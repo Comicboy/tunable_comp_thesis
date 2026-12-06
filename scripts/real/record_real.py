@@ -97,9 +97,11 @@ CONTROLS = """\
                the right hand open and still, touching nothing, until recording starts (~4 s)
                pinch during an episode: freeze the arm while you reposition, release to go on
   Keyboard     h  home (next episode)      r  discard + home      d  delete the last saved demo
-               a  re-anchor                g  relearn the glove rest      q  quit
-  An episode ends by itself: saved once the cube is 15 cm up for 3 s, discarded on the time
-  limit or when the right hand is lost. Safety is the physical e-stop; the hand has none."""
+               s  save as success (glove missed the grasp)       a  re-anchor
+               g  relearn the glove rest   q  quit
+  An episode ends by itself: saved once the cube is 15 cm up for 3 s (two fingertips in
+  contact), discarded on the time limit or when the right hand is lost. If the cube is clearly
+  up and held but nothing happens, press s. Safety is the physical e-stop; the hand has none."""
 
 
 def parse_args() -> argparse.Namespace:
@@ -121,7 +123,10 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--contact-threshold", type=float, default=0.5,
                    help="fingertip force counting as contact, in the glove's force unit "
                         "(N once calibrated; glove units before: set from test grasps)")
-    g.add_argument("--lift", type=float, default=0.15, help="lift of the TCP since the grasp formed [m]")
+    g.add_argument("--contact-fingers", type=int, default=2,
+                   help="fingertips (any, thumb included) above the threshold that make a grasp")
+    g.add_argument("--lift", type=float, default=0.15,
+                   help="lift of the TCP above its lowest point of the episode [m]")
     g.add_argument("--hold", type=float, default=3.0, help="seconds grasped and lifted")
     g.add_argument("--time-limit", type=float, default=60.0, help="an episode running longer is discarded [s]")
     g.add_argument("--settle", type=float, default=1.0,
@@ -321,8 +326,9 @@ def main() -> int:
     print(f"  admittance    {args.law}, M {args.mass:g} kg, e_max {1000 * args.max_offset:g} mm; force in "
           f"{calibration.unit}{'' if calibration.path else ' (no calibration yet)'}; noise floor "
           f"{floor or 'none'}")
-    print(f"  success       thumb + one finger > {args.contact_threshold:g} {calibration.unit}, lifted "
-          f"{100 * args.lift:g} cm for {args.hold:g} s; time limit {args.time_limit:g} s")
+    print(f"  success       {args.contact_fingers} fingertips > {args.contact_threshold:g} {calibration.unit}, "
+          f"{100 * args.lift:g} cm above the episode's lowest point for {args.hold:g} s, or s; "
+          f"time limit {args.time_limit:g} s")
     print("  start         " + ("recording at the release (rest learned at home)" if args.no_start_rest else
                                f"engage at the release, rest relearned at your pose after {0.8 + args.settle:g} s, "
                                "then recording"))
@@ -349,6 +355,8 @@ def main() -> int:
                               "hand_calibration": str(args.hand_calibration or "his"),
                               "retarget_overrides": str(args.retarget_overrides or ""),
                               "regions": str(args.regions), "noise_floor": str(floor or ""),
+                              "force_unit": calibration.unit, "glove_calibration": calibration.path,
+                              "glove_calibration_factors": calibration.factors,
                               "hand_current_a": float(args.hand_current) if args.hand_current is not None
                               else float("nan")})
     try:
@@ -377,6 +385,7 @@ def main() -> int:
             task_cfg=task_cfg, gripper=gripper, recorder=recorder, hand_retargeter=retarget,
             cameras=rig, hand_filter=hand_filter, k_values=[float(k) for k in args.stiffness],
             success=SuccessDetector(SuccessParams(contact_threshold=args.contact_threshold,
+                                                  contact_fingers=args.contact_fingers,
                                                   lift_m=args.lift, hold_s=args.hold)),
             rng=np.random.default_rng(args.seed), time_limit_s=args.time_limit, park_s=PARK_S,
             show_k=args.show_k, episode_attrs=episode_attrs, tick_log=tick_log,

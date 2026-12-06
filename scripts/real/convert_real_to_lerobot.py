@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Converts real demo files (record_real.py --record) into one local LeRobot dataset.
+
+Run in the "lerobot" conda env (LeRobot 0.6.1), with our package importable there once:
+
+    pip install -e source/tunable_comp_real          # numpy + pyyaml only, no robot code
+    python scripts/real/convert_real_to_lerobot.py logs/real/demos/lift_K*.hdf5
+    python scripts/real/convert_real_to_lerobot.py logs/real/demos/lift_K*.hdf5 --images wrist \
+        --root logs/real/datasets/lift_wrist --repo-id local/ur5wuji_real_lift_wrist
+
+Check the files with scripts/real/inspect_real.py first. Result: a LeRobot dataset (format v3.0)
+in --root, for lerobot-train with --dataset.repo_id=<repo-id> --dataset.root=<root>. Nothing is
+uploaded. Validation files (record_real.py --split val) go into a dataset of their own.
+
+What goes where (tunable_comp_real/policy_io.py, shared with rollout_real.py, so training and
+robot build the state the same way; decided 2026-12-06):
+
+    observation.state              (38)  arm q (6), arm q_dot (6), hand q measured (20, rad),
+                                         fingertip force (5), log10 K (1)
+    observation.environment_state  (3)   TCP position (--env-state tcp, default); left out with
+                                         --env-state none (then --images is needed: ACT needs one)
+    observation.images.<camera>          --images wrist (or wrist,static): the recorded JPEGs,
+                                         decoded to RGB; default none (Balázs: the wrist camera is
+                                         recorded, whether the policy uses it is open)
+    action                         (26)  [arm joint targets (6) | hand command q_cmd (20, rad)]
+
+Differences from the simulation's converter: no cube position (localised policy, one marked
+spot); 5 scalar fingertip forces instead of 15 vector components; 25 fps (the real recording
+rate) instead of 50. The hand action is the command the drives received: the recorded 0..1
+action back in radians with the command range stored in each demo (no URDF needed here).
+
+Refused (each with its reason): K = inf demos, files of different splits, demos that differ in
+force unit, calibration factors, fingertip map, noise floor, admittance law or e_max (their forces
+or K are not comparable; --allow-mixed overrides), a camera not in every demo. --sources auto
+drops demos saved with the s key.
+
+At the end the dataset is loaded back and compared with the HDF5 files at the first, middle and
+last sample of every episode (state, environment state, action, images exactly).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+from tunable_comp_real.hand_model import FINGERS
+from tunable_comp_real.policy_io import (ENV_STATES, STATE_DIM, JointRange, action_arrays, action_names,
+                                         env_state_arrays, env_state_names, state_arrays, state_names)
+
+#: Demo attributes that must agree between all converted demos (unless --allow-mixed).
+MUST_MATCH = ("force_unit", "glove_calibration_factors", "glove_regions_sha1", "glove_noise_floor",
+              "admittance_law", "admittance_max_offset", "hand_q_lower", "hand_q_upper")
+OBS = ("joint_pos", "joint_vel", "hand_q", "fingertip_force", "stiffness")
+
+
+def attr(a, key, default=None):
+    v = a[key] if key in a else default
+    return v.decode() if isinstance(v, bytes) else v
+
+
+def same(x, y) -> bool:
+    x, y = np.asarray(x), np.asarray(y)
+    if x.dtype.kind in "fc" and y.dtype.kind in "fc":
+        return x.shape == y.shape and bool(np.allclose(x, y, rtol=1e-6, atol=1e-9, equal_nan=True))
+    return x.shape == y.shape and bool(np.all(x == y))
+
+
+def decode(blob) -> np.ndarray:
+    """A recorded JPEG (his recorder: RGB frames written as BGR JPEG) -> RGB uint8 HWC."""
+    import cv2
+    img = cv2.imdecode(np.frombuffer(np.asarray(blob).tobytes(), np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError("an image does not decode")
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+
+def read_demo(d, env_kind: str, cameras: list[str]) -> dict:
+    """Everything one episode needs, from one demo group."""
+    a = d.attrs
+    obs = {k: np.asarray(d["obs"][k][()]) for k in OBS}
+    extra = {"tcp_pose": np.asarray(d["extra"]["tcp_pose"][()])}
+    k_tick = obs["stiffness"].reshape(len(obs["stiffness"]), -1)
+    K = float(k_tick.flat[0])
+    if not np.all(k_tick == K):
+        raise ValueError("K changes within the demo")
+    out = {
+        "K": K, "attrs": a,
+        "state": state_arrays(obs, K),
+        "env": env_state_arrays(extra, env_kind),
+        "action": action_arrays(np.asarray(d["actions"][()]), JointRange.from_attrs(a)),
+        "images": {c: d["obs"]["images"][c] for c in cameras},
+        "source": str(attr(a, "success_source", "auto")),
+    }
+    T = len(out["action"])
+    for c, ds in out["images"].items():
+        if ds.shape[0] != T:
+            raise ValueError(f"{ds.shape[0]} {c} images for {T} actions")
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("files", nargs="+", type=Path, help="demo files lift_K<K>.hdf5")
+    ap.add_argument("--root", type=Path, default=Path("logs/real/datasets/lift_fixed_spot"))
+    ap.add_argument("--repo-id", default="local/ur5wuji_real_lift", help="dataset name (a label only)")
+    ap.add_argument("--task", default="Lift the object from its marked spot 15 cm and hold it there")
+    ap.add_argument("--env-state", choices=tuple(ENV_STATES), default="tcp")
+    ap.add_argument("--images", default="", help="cameras to include, e.g. wrist or wrist,static (default none)")
+    ap.add_argument("--sources", default="auto,manual", help="success sources to keep: auto, manual or both")
+    ap.add_argument("--allow-mixed", action="store_true", help="convert demos that differ in " + ", ".join(MUST_MATCH))
+    ap.add_argument("--overwrite", action="store_true", help="delete --root first if it exists")
+    args = ap.parse_args()
+
+    cameras = [c for c in args.images.split(",") if c]
+    if args.env_state == "none" and not cameras:
+        raise SystemExit("ACT needs images or an environment state: pass --images, or --env-state tcp")
+    keep = set(args.sources.split(","))
+
+    # --- what to convert, and does it belong together ------------------------------------------------
+    plan, first, splits, fps, hand_names = [], None, set(), set(), None
+    for path in args.files:
+        with h5py.File(path, "r") as f:
+            fa = f["data"].attrs
+            splits.add(str(attr(fa, "split", "?")))
+            env = json.loads(attr(fa, "env_args", "{}") or "{}").get("env_kwargs", {})
+            fps.add(float(env.get("action_hz", 25.0)))
+            names = sorted((k for k in f["data"] if k.startswith("demo_")), key=lambda s: int(s.split("_")[1]))
+            for name in names:
+                d = f["data"][name]
+                a = d.attrs
+                K = float(np.asarray(attr(a, "stiffness", np.nan)).reshape(-1)[0])
+                src = str(attr(a, "success_source", "auto"))
+                if not np.isfinite(K):
+                    raise SystemExit(f"{path}:{name}: K = inf; the policy needs a finite K")
+                if src not in keep:
+                    print(f"[convert] skip {path}:{name} (saved {src})")
+                    continue
+                missing = [c for c in cameras if "images" not in d["obs"] or c not in d["obs"]["images"]]
+                if missing:
+                    raise SystemExit(f"{path}:{name}: no {', '.join(missing)} images "
+                                     f"(has {list(d['obs']['images']) if 'images' in d['obs'] else 'none'})")
+                if first is None:
+                    first = {k: np.asarray(attr(a, k)) for k in MUST_MATCH if k in a}
+                    hand_names = [n.decode() if isinstance(n, bytes) else str(n)
+                                  for n in np.asarray(attr(a, "hand_joint_names", [f"hand_{i}" for i in range(20)]))]
+                diff = [k for k, v in first.items() if k not in a or not same(attr(a, k), v)]
+                if diff and not args.allow_mixed:
+                    raise SystemExit(f"{path}:{name} differs from the first demo in {', '.join(diff)} "
+                                     "(forces or K not comparable; --allow-mixed to convert anyway)")
+                plan.append((path, name, K, src))
+    if not plan:
+        raise SystemExit("nothing to convert")
+    if len(splits) > 1:
+        raise SystemExit(f"files of different splits {sorted(splits)}: convert train and val separately")
+    if len(fps) > 1:
+        raise SystemExit(f"files recorded at different rates {sorted(fps)} Hz")
+    fps_ = int(round(fps.pop()))
+
+    # --- the dataset ----------------------------------------------------------------------------------
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    with h5py.File(plan[0][0], "r") as f:
+        probe = read_demo(f["data"][plan[0][1]], args.env_state, cameras)
+        shapes = {c: decode(probe["images"][c][0]).shape for c in cameras}
+    features = {
+        "observation.state": {"dtype": "float32", "shape": (STATE_DIM,), "names": state_names(hand_names)},
+        "action": {"dtype": "float32", "shape": (26,), "names": action_names(hand_names)},
+    }
+    if args.env_state != "none":
+        features["observation.environment_state"] = {"dtype": "float32", "shape": (ENV_STATES[args.env_state],),
+                                                     "names": env_state_names(args.env_state)}
+    for c in cameras:
+        features[f"observation.images.{c}"] = {"dtype": "image", "shape": shapes[c],
+                                               "names": ["height", "width", "channels"]}
+    print(f"[convert] {len(plan)} demos from {len(args.files)} files, split {splits.pop()}, {fps_} fps")
+    print(f"[convert] observation.state 38 (arm q, q_dot, hand q, {len(FINGERS)} forces, log10 K); "
+          f"environment_state {args.env_state}; images {', '.join(cameras) or 'none'}; action 26")
+
+    root = args.root
+    if root.exists():
+        if not args.overwrite:
+            raise SystemExit(f"{root} exists; use --overwrite to replace it")
+        shutil.rmtree(root)
+    ds = LeRobotDataset.create(repo_id=args.repo_id, fps=fps_, features=features, root=root,
+                               robot_type="ur5e_wuji_hand2", use_videos=False)
+
+    sources = []
+    for path, name, K, src in plan:
+        with h5py.File(path, "r") as f:
+            ep = read_demo(f["data"][name], args.env_state, cameras)
+            T = len(ep["action"])
+            for t in range(T):
+                frame = {"observation.state": ep["state"][t], "action": ep["action"][t], "task": args.task}
+                if args.env_state != "none":
+                    frame["observation.environment_state"] = ep["env"][t]
+                for c in cameras:
+                    frame[f"observation.images.{c}"] = decode(ep["images"][c][t])
+                ds.add_frame(frame)
+        ds.save_episode()
+        sources.append({"episode": len(sources), "file": str(path), "demo": name, "stiffness": K,
+                        "success_source": src, "samples": T})
+        print(f"[convert] episode {len(sources) - 1:3d} <- {path}:{name} (K = {K:g}, {T} samples, {src})")
+    ds.finalize()
+    (root / "source_episodes.json").write_text(json.dumps(sources, indent=1))
+    (root / "conversion.json").write_text(json.dumps({
+        "layout": "tunable_comp_real.policy_io", "env_state": args.env_state, "images": cameras,
+        "files": [str(p) for p in args.files], "sources": sorted(keep),
+        "matched_attrs": {k: np.asarray(v).tolist() for k, v in (first or {}).items()}}, indent=1, default=str))
+
+    # --- load it back and compare ---------------------------------------------------------------------
+    check = LeRobotDataset(args.repo_id, root=root)
+    n_frames = sum(s["samples"] for s in sources)
+    print(f"\n[check] loaded back: {check.num_episodes} episodes, {check.num_frames} frames "
+          f"(expected {len(sources)}, {n_frames})")
+    ok = check.num_episodes == len(sources) and check.num_frames == n_frames
+    worst, worst_img, i = 0.0, 0.0, 0
+    for s in sources:
+        with h5py.File(s["file"], "r") as f:
+            ep = read_demo(f["data"][s["demo"]], args.env_state, cameras)
+            for t in (0, s["samples"] // 2, s["samples"] - 1):
+                item = check[i + t]
+                worst = max(worst, float(np.abs(item["observation.state"].numpy() - ep["state"][t]).max()),
+                            float(np.abs(item["action"].numpy() - ep["action"][t]).max()))
+                if args.env_state != "none":
+                    worst = max(worst, float(np.abs(item["observation.environment_state"].numpy() - ep["env"][t]).max()))
+                for c in cameras:
+                    img = item[f"observation.images.{c}"].numpy()            # (C, H, W) float 0..1
+                    ref = decode(ep["images"][c][t]).transpose(2, 0, 1) / 255.0
+                    worst_img = max(worst_img, float(np.abs(img - ref).max()))
+                ok &= int(item["episode_index"]) == s["episode"] and int(item["frame_index"]) == t
+        i += s["samples"]
+    ok &= worst == 0.0 and worst_img < 1e-6
+    print(f"[check] largest difference to the HDF5 data: {worst:.2e}" + (f", images {worst_img:.2e}" if cameras else ""))
+    st = check.meta.stats["observation.state"]
+    print(f"[check] log10 K (last state number): mean {float(st['mean'][-1]):.3f}, std {float(st['std'][-1]):.3f}; "
+          f"K per episode: {sorted({s['stiffness'] for s in sources})}")
+    print(f"\n[convert] {'DATASET OK' if ok else 'CHECK FAILED'}: {root.resolve()}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

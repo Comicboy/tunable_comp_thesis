@@ -3,9 +3,10 @@
 
     python scripts/real/test_episodes.py
 
-  1. SuccessDetector: no success without a grasp, with the thumb alone or the fingers alone, or
-     below 15 cm; success exactly after 3 s grasped and >= 15 cm up; a short glove dropout does
-     not break the hold, letting go resets the grasp reference;
+  1. SuccessDetector (rule of 2026-12-06): no success without a grasp, with one fingertip alone,
+     or below 15 cm; two fingertips (any, no thumb needed) are a grasp; success exactly after 3 s
+     grasped and >= 15 cm above the episode's lowest TCP point; a short glove dropout does not
+     break the hold; letting go loses the grasp but not the reference height;
   2. draw_stiffness: a K that has all its demos is never drawn; balanced otherwise;
   3. the recorders (the supervisor's EpisodeRecorder + ours, real h5py, files in a temp folder):
      one file per K, the total count shown instead of the per-file one, pending attributes
@@ -39,7 +40,7 @@ def check(ok: bool, text: str) -> None:
 # ------------------------------------------------------------------------------------------------ #
 
 def success() -> None:
-    print("1. SuccessDetector (15 cm for 3 s, contact threshold 0.5)")
+    print("1. SuccessDetector (15 cm above the lowest TCP point for 3 s, 2 fingertips > 0.5)")
     dt = 0.008
     grip = np.array([1.0, 1.0, 1.0, 0.0, 0.0])
 
@@ -62,12 +63,15 @@ def success() -> None:
     t, hit = run(det, 5.0, np.array([1.0, 0, 0, 0, 0]), 0.30, 0.50)
     check(hit is None and not det.grasped, "thumb alone: no grasp")
     det.reset()
-    t, hit = run(det, 5.0, np.array([0, 1.0, 1.0, 1.0, 1.0]), 0.30, 0.50)
-    check(hit is None and not det.grasped, "four fingers without the thumb: no grasp")
-
+    t, hit = run(det, 5.0, np.array([0, 0, 1.0, 0, 0]), 0.30, 0.50)
+    check(hit is None and not det.grasped, "middle finger alone: no grasp")
     det.reset()
-    t, _ = run(det, 0.5, grip, 0.30)                       # grasp forms on the table at z = 0.30
-    check(det.grasped and abs(det.z0 - 0.30) < 1e-9, "grasp formed: reference height = TCP height then")
+    t, _ = run(det, 0.5, np.array([0, 1.0, 1.0, 0, 0]), 0.30)
+    check(det.grasped, "index + middle without the thumb: a grasp")
+    det.reset()
+    t, _ = run(det, 0.5, np.zeros(5), 0.35, 0.30)          # hand comes down to the object
+    t, _ = run(det, 0.5, grip, 0.30, t0=t)                 # grasp at the lowest point, z = 0.30
+    check(det.grasped and abs(det.z_min - 0.30) < 1e-9, "reference height = the lowest TCP point so far")
     t, _ = run(det, 1.0, grip, 0.30, 0.44, t)              # lift 14 cm
     t, hit = run(det, 5.0, grip, 0.44, t0=t)
     check(hit is None and abs(det.lift - 0.14) < 1e-9, f"held at 14 cm for 5 s: no success (lift {det.lift:.3f} m)")
@@ -89,8 +93,9 @@ def success() -> None:
     t, _ = run(det, 0.5, grip, 0.30)
     t, _ = run(det, 0.5, np.zeros(5), 0.30, t0=t)           # let go for 0.5 s
     check(not det.grasped, "let go for 0.5 s: grasp lost")
-    t, _ = run(det, 0.5, grip, 0.40, t0=t)                  # grasp again 10 cm higher
-    check(abs(det.z0 - 0.40) < 1e-9 and abs(det.lift) < 1e-9, "a new grasp sets a new reference height")
+    t, _ = run(det, 0.5, grip, 0.30, 0.40, t0=t)            # grasp again, 10 cm higher
+    check(det.grasped and abs(det.z_min - 0.30) < 1e-9 and abs(det.lift - 0.10) < 1e-9,
+          "a new grasp higher up keeps the episode's lowest point as reference (lift 10 cm)")
     check("K" not in det.status() and "cm" in det.status(), f"status line: {det.status()!r}")
 
 

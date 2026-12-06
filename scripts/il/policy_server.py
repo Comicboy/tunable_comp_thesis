@@ -1,4 +1,4 @@
-"""Serves a trained LeRobot policy over a local TCP socket, for rollouts in Isaac Lab.
+"""Serves a trained LeRobot policy over a TCP socket, for rollouts in Isaac Lab and on the real robot.
 
 Runs in the "lerobot" conda env (LeRobot 0.6.1, Python 3.12). The rollout script
 (scripts/il/rollout_policy.py) runs in the Isaac Lab env and asks this server for one action per env
@@ -20,13 +20,19 @@ chunks' predictions for this step (weights exp(-coeff * i), i = 0 for the oldest
 n_action_steps and the ensembling only change inference, so they can be chosen here without retraining.
 
 Protocol: one JSON object per line, request -> reply.
-    {"cmd": "info"}                                       -> policy type, sizes, inference settings
+    {"cmd": "info"}                                       -> policy type, sizes, image keys, inference settings
     {"cmd": "reset"}                                      -> clears the action queue (call at every episode start)
     {"cmd": "act", "state": [48], "env_state": [3]}       -> {"action": [26], "infer_ms": ..., "replanned": ...}
+    {"cmd": "act", "state": [38], "images": {"wrist": "<base64 JPEG>"}}     (real robot, 2026-12-06)
+"env_state" only when the policy was trained with an environment state; "images" (camera name ->
+base64 JPEG, as the recorder stores them, so the policy sees the same compression as in training)
+only when it was trained with images. Images are decoded to RGB and must have the trained size.
 One client at a time; when it disconnects the server waits for the next one (Ctrl+C to stop).
+--host 0.0.0.0 serves other machines (e.g. the GPU PC serving the robot PC); default local only.
 """
 
 import argparse
+import base64
 import json
 import socket
 import time
@@ -48,7 +54,8 @@ import act_ktoken  # noqa: F401,E402
 parser = argparse.ArgumentParser(description="Serve a LeRobot policy to the Isaac Lab rollout script.")
 parser.add_argument("--policy", required=True, help="checkpoint folder with config.json + model.safetensors "
                     "(…/checkpoints/<step>/pretrained_model)")
-parser.add_argument("--port", type=int, default=9880, help="TCP port on 127.0.0.1")
+parser.add_argument("--port", type=int, default=9880, help="TCP port")
+parser.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: every interface)")
 parser.add_argument("--device", default="cuda")
 parser.add_argument("--n_action_steps", type=int, default=None,
                     help="actions executed per predicted chunk (default: the checkpoint's, ACT: 100)")
@@ -59,6 +66,16 @@ parser.add_argument("--task", default="Lift the cube 15 cm above the table and h
 args = parser.parse_args()
 
 STATE, ENV_STATE, ACTION = "observation.state", "observation.environment_state", "action"
+IMAGES = "observation.images."
+
+
+def decode_jpeg(text: str):
+    """base64 JPEG (his recorder: RGB frames written as BGR JPEG) -> RGB uint8 (H, W, 3)."""
+    import cv2
+    img = cv2.imdecode(np.frombuffer(base64.b64decode(text), np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError("an image does not decode")
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
 def load_policy():
@@ -85,13 +102,16 @@ def load_policy():
 
 def main():
     cfg, policy, pre, post = load_policy()
-    dims = {k: int(cfg.input_features[k].shape[0]) for k in (STATE, ENV_STATE)}
+    dims = {k: int(cfg.input_features[k].shape[0]) for k in (STATE, ENV_STATE) if k in cfg.input_features}
     dims[ACTION] = int(cfg.output_features[ACTION].shape[0])
+    images = {k[len(IMAGES):]: tuple(int(v) for v in ft.shape) for k, ft in cfg.input_features.items()
+              if k.startswith(IMAGES)}                                   # camera -> (C, H, W)
     info = {
         "policy": cfg.type,
         "checkpoint": str(Path(args.policy).resolve()),
         "state_dim": dims[STATE],
-        "env_state_dim": dims[ENV_STATE],
+        "env_state_dim": dims.get(ENV_STATE, 0),
+        "images": {c: list(s) for c, s in images.items()},
         "action_dim": dims[ACTION],
         "chunk_size": getattr(cfg, "chunk_size", None),
         "n_action_steps": getattr(cfg, "n_action_steps", None),
@@ -106,11 +126,20 @@ def main():
         pre.reset()
         post.reset()
 
-    def act(state, env_state):
-        obs = {STATE: np.asarray(state, dtype=np.float32), ENV_STATE: np.asarray(env_state, dtype=np.float32)}
-        if obs[STATE].shape != (dims[STATE],) or obs[ENV_STATE].shape != (dims[ENV_STATE],):
-            raise ValueError(f"expected state {dims[STATE]} and env_state {dims[ENV_STATE]} numbers, "
-                             f"got {obs[STATE].shape} and {obs[ENV_STATE].shape}")
+    def act(state, env_state=None, imgs=None, raw=None):
+        obs = {STATE: np.asarray(state, dtype=np.float32)}
+        if ENV_STATE in dims:
+            obs[ENV_STATE] = np.asarray(env_state if env_state is not None else [], dtype=np.float32)
+        for k in (STATE, ENV_STATE):
+            if k in obs and obs[k].shape != (dims[k],):
+                raise ValueError(f"expected {dims[k]} numbers for {k}, got {obs[k].shape}")
+        for cam, (c, h, w) in images.items():
+            if raw is None and cam not in (imgs or {}):
+                raise ValueError(f"the policy needs a {cam} image; the request has {sorted(imgs or {}) or 'none'}")
+            img = raw[cam] if raw is not None else decode_jpeg(imgs[cam])
+            if img.shape != (h, w, c):
+                raise ValueError(f"{cam} image {img.shape}, trained on {(h, w, c)}")
+            obs[IMAGES + cam] = img
         queue = getattr(policy, "_action_queue", None)
         replanned = queue is None or len(queue) == 0  # ACT predicts a new chunk on this call
         t0 = time.perf_counter()
@@ -123,15 +152,16 @@ def main():
         return {"action": a.tolist(), "infer_ms": 1000 * (time.perf_counter() - t0), "replanned": bool(replanned)}
 
     # warm-up: the first call on the GPU is slow (~100 ms: kernels are loaded/compiled), so do it now
-    warm = act([0.0] * dims[STATE], [0.0] * dims[ENV_STATE])
+    warm = act([0.0] * dims[STATE], [0.0] * dims.get(ENV_STATE, 0),
+               raw={cam: np.zeros((h, w, c), np.uint8) for cam, (c, h, w) in images.items()})
     reset()
     print(f"[server] warm-up call {warm['infer_ms']:.1f} ms")
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", args.port))
+    srv.bind((args.host, args.port))
     srv.listen(1)
-    print(f"[server] listening on 127.0.0.1:{args.port} (Ctrl+C to stop)")
+    print(f"[server] listening on {args.host}:{args.port} (Ctrl+C to stop)")
     try:
         while True:
             conn, _ = srv.accept()
@@ -144,7 +174,7 @@ def main():
                         req = json.loads(line)
                         cmd = req.get("cmd")
                         if cmd == "act":
-                            rep = act(req["state"], req["env_state"])
+                            rep = act(req["state"], req.get("env_state"), req.get("images"))
                         elif cmd == "reset":
                             reset()
                             rep = {"ok": True}

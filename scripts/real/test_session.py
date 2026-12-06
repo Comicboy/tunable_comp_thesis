@@ -14,7 +14,8 @@ A scripted operator goes through whole episodes:
      the glove rest is relearned at the operator's pose after the ease-in + settle_s, then
      recording starts (rest_at_start, 2026-12-01); a lost hand or r while settling goes home;
   2. grasp + 17 cm lift -> saved by itself after 3 s; the file holds the demo with our keys;
-  3. d deletes it; h homes; r mid-episode discards and homes; s is ignored;
+  3. d deletes it; h homes; s mid-episode saves it as a manual success (2026-12-06), d deletes
+     that too; r mid-episode discards and homes;
   4. the time limit and a tracking loss discard and home;
   5. two more successes reach one demo per K -> finished; q quits;
   6. K never appears on the status line;
@@ -30,6 +31,7 @@ import contextlib
 import importlib.util
 import io
 import logging
+import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -307,12 +309,25 @@ def operator(sess: RealTeleopSession, op: Operator, arm: FakeArm, files, clock: 
     yield from ticks(5)
     check(arm.rehomes == rehomes + 1 and sess.phase == WAITING, "h: homed, waiting for the next episode")
     yield from gate()
+    yield from ticks(250)                    # 2 s recorded: his recorder refuses < 10 frames
     op.keys.append("s")
-    yield from ticks(10)
-    check(sess.phase == RECORDING and sess.recorder.n_saved == 0, "s during an episode is ignored")
+    yield from ticks(5)
+    saved = sess.phase == DONE and sess.recorder.n_saved == 1
+    with h5py.File(demo_path(files, sess.k), "r") as f:
+        a = f["data/demo_0"].attrs
+        src, grasped = str(a.get("success_source", "")), bool(a.get("success_grasped_at_save", True))
+    check(saved and src == "manual" and not grasped,
+          "s during an episode: saved as a manual success (source and grasp state stored)")
+    op.keys.append("d")
+    yield from ticks(5)
+    op.keys.append("h")
+    yield from ticks(5)
+    check(sess.recorder.n_saved == 0 and sess.phase == WAITING and arm.rehomes == rehomes + 2,
+          "d deletes the manual demo, h homes")
+    yield from gate()
     op.keys.append("r")
     yield from ticks(5)
-    check(sess.phase == WAITING and arm.rehomes == rehomes + 2 and sess.recorder.n_saved == 0
+    check(sess.phase == WAITING and arm.rehomes == rehomes + 3 and sess.recorder.n_saved == 0
           and not sess.recording, "r: discarded and homed")
 
     # settling interrupted: r, then a lost right hand -> home, nothing recorded
@@ -362,6 +377,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--regions", type=Path, default=Path("config/real/glove_tip_regions.yaml"))
     ap.add_argument("--urdf", type=Path, default=None)
+    ap.add_argument("--keep", type=Path, default=None, metavar="DIR",
+                    help="copy the demo files and the tick log here (e.g. to try inspect_real.py on them)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.ERROR)
     model = HandModel(args.urdf)
@@ -395,6 +412,10 @@ def main() -> int:
         with contextlib.redirect_stdout(out):
             sess.run()
         log_path = sess.tick_log.save(files / "ticks.npz")
+        if args.keep is not None:
+            args.keep.mkdir(parents=True, exist_ok=True)
+            for src in files.iterdir():
+                shutil.copy2(src, args.keep / src.name)
         with np.load(log_path) as z:
             log = {k: z[k] for k in z.files}
     text = out.getvalue()

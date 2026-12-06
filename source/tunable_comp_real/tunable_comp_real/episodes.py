@@ -42,9 +42,14 @@ class SuccessParams:
     """When a lift counts as a success. Defaults as the sim's success term (15 cm for 3 s)."""
 
     #: Fingertip force that counts as contact, in the glove's force unit (N once calibrated; the
-    #: sim's perturbations used 0.5 N). Before the calibration: glove units, set from test grasps.
+    #: sim's perturbations used 0.5 N). Before the calibration: glove units.
     contact_threshold: float = 0.5
-    #: Lift of the TCP since the grasp formed, m.
+    #: How many fingertips (any, thumb included) must be above the threshold for "grasped".
+    #: 2026-12-06 (Balázs): 2 of any; the earlier rule (thumb + one finger) failed whenever the
+    #: thumb's contact missed its sensed cells.
+    contact_fingers: int = 2
+    #: Lift of the TCP above the lowest TCP point of the episode, m (the object lay on the table
+    #: when the hand was lowest, at the grasp).
     lift_m: float = 0.15
     #: How long grasped and lifted must hold without a break, s.
     hold_s: float = 3.0
@@ -54,7 +59,12 @@ class SuccessParams:
 
 
 class SuccessDetector:
-    """Grasped + lifted >= lift_m, continuously for hold_s. Call update() once per servo tick."""
+    """Grasped + lifted >= lift_m above the episode's lowest TCP point, continuously for hold_s.
+    Call update() once per servo tick.
+
+    Reference height (changed 2026-12-06): the lowest TCP height of the episode so far, instead of
+    the height when the grasp formed, so a glove flicker during the lift can no longer move the
+    reference up and hide a success."""
 
     def __init__(self, params: SuccessParams | None = None) -> None:
         self.p = params or SuccessParams()
@@ -62,52 +72,54 @@ class SuccessDetector:
 
     def reset(self) -> None:
         """New episode."""
-        self.z0: float | None = None      # TCP height when the grasp formed, m
+        self.z_min: float | None = None   # lowest TCP height of the episode, m
         self.grasped = False
-        self.lift = 0.0                   # m
+        self.lift = 0.0                   # m above z_min
         self.hold = 0.0                   # s grasped and lifted without a break
-        self.max_lift = 0.0               # m, largest lift of this episode
+        self.max_lift = 0.0               # m, largest lift while grasped
         self.succeeded = False
         self._lost_for = 0.0
         self._t: float | None = None
 
     def contact(self, force: np.ndarray) -> bool:
-        """Thumb and at least one of the four fingers above the threshold."""
+        """At least contact_fingers fingertips above the threshold."""
         F = np.asarray(force, dtype=float).reshape(5)
-        thr = self.p.contact_threshold
-        return bool(F[0] > thr and np.any(F[1:] > thr))
+        return int(np.sum(F > self.p.contact_threshold)) >= self.p.contact_fingers
 
     def update(self, force: np.ndarray, tcp_z: float, now: float) -> bool:
         """force: the 5 fingertip forces (thumb..little); tcp_z: measured TCP height, m; now: a
         monotonic time, s. Returns True from the tick the success condition is met."""
         dt = 0.0 if self._t is None else max(now - self._t, 0.0)
         self._t = now
+        z = float(tcp_z)
+        self.z_min = z if self.z_min is None else min(self.z_min, z)
         if self.contact(force):
             self._lost_for = 0.0
-            if self.z0 is None:
-                self.z0 = float(tcp_z)    # the grasp forms with the cube still on the table
-        elif self.z0 is not None:
+            self.grasped = True
+        elif self.grasped:
             self._lost_for += dt
             if self._lost_for > self.p.release_s:
-                self.z0 = None            # let go (or dropped): a new grasp sets a new reference
-        self.grasped = self.z0 is not None
-        self.lift = float(tcp_z) - self.z0 if self.grasped else 0.0
-        self.max_lift = max(self.max_lift, self.lift)
+                self.grasped = False      # let go (or dropped)
+        self.lift = z - self.z_min
+        if self.grasped:
+            self.max_lift = max(self.max_lift, self.lift)
         self.hold = self.hold + dt if (self.grasped and self.lift >= self.p.lift_m) else 0.0
         self.succeeded = self.succeeded or self.hold >= self.p.hold_s
         return self.succeeded
 
     def status(self) -> str:
         """For the operator's status line (says nothing about K)."""
+        lift = f" lift {100 * self.lift:4.1f}/{100 * self.p.lift_m:.0f} cm"
         if not self.grasped:
-            return " grasp: no"
-        return f" lift {100 * self.lift:4.1f}/{100 * self.p.lift_m:.0f} cm, hold {self.hold:3.1f}/{self.p.hold_s:g} s"
+            return " grasp: no" + lift
+        return lift + f", hold {self.hold:3.1f}/{self.p.hold_s:g} s"
 
     def attrs(self) -> dict[str, float]:
         """Per-episode attributes: the criterion and what this episode reached."""
-        return {"success_contact_threshold": self.p.contact_threshold, "success_lift_m": self.p.lift_m,
-                "success_hold_s": self.p.hold_s, "success_release_s": self.p.release_s,
-                "max_lift_m": self.max_lift}
+        return {"success_contact_threshold": self.p.contact_threshold,
+                "success_contact_fingers": self.p.contact_fingers, "success_lift_m": self.p.lift_m,
+                "success_lift_reference": "lowest_tcp", "success_hold_s": self.p.hold_s,
+                "success_release_s": self.p.release_s, "max_lift_m": self.max_lift}
 
 
 # ------------------------------------------------------------------------------------------------ #

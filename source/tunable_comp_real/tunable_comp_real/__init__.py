@@ -13,10 +13,15 @@ imports nothing from Isaac Lab, so it runs in the `teleop` env. Modules:
                  TactileFingertipAdmittance: our hand_filter for his TeleopSession (glove ->
                  fingertip forces -> admittance -> command; recorded keys incl. per-tick history;
                  hidden K)
-    episodes     episode logic of the recording: success check (grasped + lifted 15 cm for 3 s),
-                 one recorder per K with delete-last, the hidden weighted K draw
+    episodes     episode logic of the recording: success check (2 fingertips in contact, TCP 15 cm
+                 above the episode's lowest point for 3 s), one recorder per K with delete-last, the
+                 hidden weighted K draw
     session      RealTeleopSession: his TeleopSession with our episode flow (home, pinch + release
-                 start, automatic success, r / d / h keys, hidden K)
+                 start, settling, automatic or manual (s) success, r / d / h keys, hidden K)
+    policy_io    what the real policy sees and outputs (state 38, optional TCP / images, action 26
+                 in rad): one definition for convert_real_to_lerobot.py and rollout_real.py
+    retarget_config
+                 overrides merged into his finger-retargeting yaml
     wrist_pivot  WristPivotRetargeter: the operator's wrist drives the robot hand's wrist (not the
                  pendant TCP); pivot_offset() from the TCP offset and the measured mount distance
     ticklog      TickLog: every servo tick, operator input and robot output (record_real.py --log)

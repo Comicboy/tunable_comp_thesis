@@ -20,12 +20,16 @@ with Balázs on 2026-11-26, modelled on the simulation's scripts/teleop/teleop_l
              the operator's pose and the glove folds differently (2026-12-01: the ring read 0.23
              from that move alone, for the whole episode). A lost right hand while settling goes
              home (nothing recorded). Without rest_at_start the release starts recording at once.
-  success    SuccessDetector (episodes.py): grasped and lifted >= 15 cm for 3 s -> the demo is
-             saved by itself. Teleop stays live and unrecorded: put the cube down, let go, h.
+  success    SuccessDetector (episodes.py): two fingertips in contact and the TCP >= 15 cm above
+             the episode's lowest point for 3 s -> the demo is saved by itself. Teleop stays live
+             and unrecorded: put the cube down, let go, h.
+  s          manual success (2026-12-06, Balázs): saves the running episode as a success when the
+             glove misses the grasp; each demo stores which way it was saved (success_source
+             "auto" / "manual") and the lift and grasp state at that moment.
   r          discard the episode (if one runs) and go home. Also on the time limit and when the
              right hand's tracking is lost (his session then opens the hand: the demo is spoilt).
   d          delete the last demo saved in this session.
-  t, s, f    off: episodes start with the gate and end on success only.
+  t, f       off: episodes start with the gate; failures are not saved.
   q          quit (his).
 
 Why these methods:
@@ -305,14 +309,17 @@ class RealTeleopSession(TeleopSession):
         if self.success.update(self.hand_filter.force, float(state.actual_tcp_pose[2]), now):
             self._succeed(now)
 
-    def _succeed(self, now: float) -> None:
+    def _succeed(self, now: float, source: str = "auto") -> None:
         self.phase = DONE
         if self.recorder is None:
-            print("\n  SUCCESS (practice). Put the cube down, let go, h for the next episode.")
+            print(f"\n  SUCCESS ({source}, practice). Put the cube down, let go, h for the next episode.")
             self.server.banner("SUCCESS", "ok")
             return
         self.recorder.set_episode_attrs(**self.success.attrs(), duration_s=now - self._t_start,
-                                        late_ticks=int(self.hand_filter.late_ticks - self._late0))
+                                        late_ticks=int(self.hand_filter.late_ticks - self._late0),
+                                        success_source=source, success_lift_at_save_m=self.success.lift,
+                                        success_grasped_at_save=bool(self.success.grasped),
+                                        success_hold_at_save_s=self.success.hold)
         n_before = self.recorder.n_saved
         self._save_episode(success=True)     # his: refuses < 10 frames, banners, haptic
         if self.recorder.n_saved > n_before:
@@ -340,8 +347,14 @@ class RealTeleopSession(TeleopSession):
         elif action == "discard":
             self._discard("r")
             self.go_home()
+        elif action == "save" and self.phase == RECORDING and self.recording:
+            print(f"\n  manual success (lift {100 * self.success.lift:.1f} cm, "
+                  f"{'grasped' if self.success.grasped else 'glove: no grasp'})")
+            self._succeed(self.clock(), source="manual")
+        elif action == "save" and self.phase == RECORDING:
+            self._succeed(self.clock(), source="manual")      # practice run
         elif action in ("start", "save", "save_failure"):
-            self.server.banner("start: pinch + release; saved on success", "bad")
+            self.server.banner("start: pinch + release; s saves a running episode", "bad")
         elif action == "engage" and self.phase in (WAITING, SETTLING):
             self.server.banner("pinch + release to start", "bad")
         elif action == "delete_last":

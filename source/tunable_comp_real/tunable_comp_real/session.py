@@ -8,8 +8,18 @@ with Balázs on 2026-11-26, modelled on the simulation's scripts/teleop/teleop_l
              low height), then his go_home (arm to home_q, force sensor zeroed, anchor dropped,
              limiter reset); then the glove rest is relearned (touch nothing for 2 s), a new K is
              drawn and set, hidden, and the arm stays disengaged.
-  start      left pinch, then release (as the sim's start gate): engaged, recording starts.
-             Needs the glove ready. SPACE is ignored while waiting, so it cannot skip the gate.
+  start      left pinch held >= 0.5 s, then release (as the sim's start gate). Needs the glove
+             ready and the left hand tracked throughout; a shorter "pinch" (2026-12-01: the Quest
+             reported a 0.22 s one from a relaxed hand) does not count. SPACE is ignored while
+             waiting, so it cannot skip the gate.
+  settle     (rest_at_start, default; Balázs 2026-12-01) the release engages (arm and fingers
+             follow; his loop eases the fingers into the operator's pose over 0.8 s), then after
+             settle_s more the glove rest is relearned at that pose (2 s): the operator holds the
+             hand open, still and touching nothing. Recording starts when the glove is ready again.
+             Why: the rest learned at home is taken at the neutral pose; the fingers then move to
+             the operator's pose and the glove folds differently (2026-12-01: the ring read 0.23
+             from that move alone, for the whole episode). A lost right hand while settling goes
+             home (nothing recorded). Without rest_at_start the release starts recording at once.
   success    SuccessDetector (episodes.py): grasped and lifted >= 15 cm for 3 s -> the demo is
              saved by itself. Teleop stays live and unrecorded: put the cube down, let go, h.
   r          discard the episode (if one runs) and go home. Also on the time limit and when the
@@ -46,11 +56,35 @@ import numpy as np
 from quest_teleop2.teleop.session import TeleopSession
 
 from .episodes import StiffnessRecorders, SuccessDetector, draw_stiffness, k_name
+from .ticklog import TickLog
 from .wrist_pivot import WristPivotRetargeter
 
 _log = logging.getLogger(__name__)
 
-WAITING, RECORDING, DONE, FINISHED = "waiting", "recording", "done", "finished"
+WAITING, SETTLING, RECORDING, DONE, FINISHED = "waiting", "settling", "recording", "done", "finished"
+PHASE_CODE = {WAITING: 0, RECORDING: 1, DONE: 2, FINISHED: 3, SETTLING: 4}   # 4: added 2026-12-01
+#: Settling gives up (and goes home) if the glove is not ready this long after the rest started.
+SETTLE_TIMEOUT_S = 5.0
+
+#: Block letters for the terminal messages the operator must not miss (5 rows each).
+_FONT = {
+    "H": ["█   █", "█   █", "█████", "█   █", "█   █"],
+    "O": [" ███ ", "█   █", "█   █", "█   █", " ███ "],
+    "L": ["█    ", "█    ", "█    ", "█    ", "█████"],
+    "D": ["████ ", "█   █", "█   █", "█   █", "████ "],
+    "S": [" ████", "█    ", " ███ ", "    █", "████ "],
+    "T": ["█████", "  █  ", "  █  ", "  █  ", "  █  "],
+    "I": ["█████", "  █  ", "  █  ", "  █  ", "█████"],
+    "G": [" ████", "█    ", "█  ██", "█   █", " ███ "],
+    " ": ["   "] * 5,
+}
+YELLOW, GREEN, RESET = "\033[1;33m", "\033[1;32m", "\033[0m"
+
+
+def big_text(text: str, colour: str = "") -> str:
+    """text (letters of _FONT only) as 5 rows of block letters, framed by blank lines."""
+    rows = ["  ".join(_FONT[c][r] for c in text.upper()) for r in range(5)]
+    return "\n\n" + "\n".join(f"{colour}    {row}{RESET if colour else ''}" for row in rows) + "\n"
 
 
 class RealTeleopSession(TeleopSession):
@@ -62,12 +96,18 @@ class RealTeleopSession(TeleopSession):
                  rng: np.random.Generator | None = None, time_limit_s: float = 60.0,
                  park_s: float = 1.0, show_k: bool = False,
                  episode_attrs: dict[str, object] | None = None,
-                 clock: Callable[[], float] = time.monotonic, **kwargs) -> None:
+                 clock: Callable[[], float] = time.monotonic, tick_log: TickLog | None = None,
+                 pinch_hold_s: float = 0.5, rest_at_start: bool = True, settle_s: float = 1.0,
+                 **kwargs) -> None:
         """Arguments of TeleopSession, plus:
         k_values: the stiffnesses drawn from [N/m]; success: the success check;
         time_limit_s: an episode running longer is discarded; park_s: finger ramp to neutral;
         show_k: print K (practice only); episode_attrs: stored with every demo (cube spot,
-        hand cutoff, ...); clock: monotonic seconds (replaceable for offline tests).
+        hand cutoff, ...); clock: monotonic seconds (replaceable for offline tests);
+        tick_log: if given, every tick is logged into it (diagnostics, ticklog.py);
+        pinch_hold_s: how long the left pinch must be held before its release starts an episode;
+        rest_at_start: after the release, relearn the glove rest at the operator's pose before
+        recording; settle_s: wait this long after the fingers' 0.8 s ease-in before learning it.
         The recorder, if any, must be a StiffnessRecorders; the hand_filter is required."""
         super().__init__(*args, **kwargs)
         # His loop calls self.retargeter.anchor / target / clear; ours pivots about the hand's wrist.
@@ -84,12 +124,19 @@ class RealTeleopSession(TeleopSession):
         self.show_k = show_k
         self.episode_attrs = dict(episode_attrs or {})
         self.clock = clock
+        self.tick_log = tick_log
         self.key_hook = self._on_key
         self.phase = WAITING
         self.k: float | None = None
         self.episodes_started = 0
         self._open_pose = self._hand_open_pose.copy()   # his tracking-lost fallback, restored at start
         self._seen_pinch = False
+        self.pinch_hold_s = pinch_hold_s
+        self._pinch_since: float | None = None
+        self.rest_at_start = rest_at_start
+        self.settle_s = settle_s
+        self._t_engage = 0.0
+        self._rest_started = False
         self._t_home = self._t_start = 0.0
         self._late0 = 0
 
@@ -110,6 +157,7 @@ class RealTeleopSession(TeleopSession):
         self._hand_open_pose = neutral.copy()
         self.engaged = False
         self._seen_pinch = False
+        self._pinch_since = None
         self.success.reset()
         self.hand_filter.learn_rest()
         self._t_home = self.clock()
@@ -144,22 +192,77 @@ class RealTeleopSession(TeleopSession):
 
     def _handle_events(self, snap, state) -> None:
         super()._handle_events(snap, state)
+        if self.tick_log is not None:
+            self._log_tick(snap, state)
         if self.phase == WAITING:
             self._wait_for_gate(snap)
+        elif self.phase == SETTLING:
+            self._settle(snap)
         elif self.phase == RECORDING:
             self._check_episode(snap, state)
 
+    def _log_tick(self, snap, state) -> None:
+        hf, hand = self.hand_filter, snap.hand
+        self.tick_log.add(
+            t=self.clock(), phase=PHASE_CODE[self.phase], engaged=self.engaged, clutch=snap.clutch,
+            gate_pinch=snap.gate_pinching, hand_tracked=hand is not None, hand_age=snap.hand_age,
+            wrist_pos=None if hand is None else hand.wrist_pos,
+            wrist_quat=None if hand is None else hand.wrist_quat,
+            hand_joints=None if hand is None else hand.joints,   # 25 tracked joints: retargeting replay
+            tcp_target=self.limiter.last_command, tcp_pose=state.actual_tcp_pose, arm_q=state.actual_q,
+            hand_q_ref=hf.law.q_ref, hand_q_cmd=hf.law.q_cmd, hand_q=hf.q,
+            hand_current=self.gripper.currents(),       # as of the filter's state() read this tick
+            force=hf.force, glove=hf.pressure, glove_seq=hf._seq, tick_interval=hf.tick_interval)
+
     def _wait_for_gate(self, snap) -> None:
-        """Left pinch, then release, with the glove ready -> start."""
+        """Left pinch held >= pinch_hold_s, then release, glove ready, left hand tracked -> start."""
         if not self.hand_filter.ready:
-            self._seen_pinch = False
+            self._seen_pinch, self._pinch_since = False, None
             return
         # DualHandInput reports the gate pinch whether engaged or not; its age is controller_age.
         gate_fresh = snap.gate_hand is not None and snap.controller_age < 0.3
+        if not gate_fresh:                       # left hand lost: start over
+            self._seen_pinch, self._pinch_since = False, None
+            return
         if snap.gate_pinching:
-            self._seen_pinch = True
-        elif self._seen_pinch and gate_fresh:
+            now = self.clock()
+            if self._pinch_since is None:
+                self._pinch_since = now
+            if now - self._pinch_since >= self.pinch_hold_s:
+                self._seen_pinch = True          # held long enough: its release starts
+        else:
+            self._pinch_since = None
+            if self._seen_pinch:
+                self._engage() if self.rest_at_start else self._start()
+
+    def _engage(self) -> None:
+        """Gate passed: engage now, record once the glove rest has been relearned at this pose."""
+        self.engaged = True                  # the clutch rises next tick: anchor + 0.8 s finger ease
+        self.phase = SETTLING
+        self._t_engage = self.clock()
+        self._rest_started = False
+        print(big_text("HOLD STILL", YELLOW))
+        print("  engaged: hold your hand open and still, touch nothing (glove rest at your pose); "
+              "recording starts at GO")
+        self.server.banner("hold still, touch nothing", "warn")
+
+    def _settle(self, snap) -> None:
+        """Ease-in, settle_s, then the rest (2 s); recording starts when the glove is ready."""
+        if snap.hand is None:
+            print("\n  right hand lost while settling: home")
+            self.go_home()
+            return
+        waited = self.clock() - self._t_engage
+        if not self._rest_started:
+            if waited >= self.ENGAGE_EASE_S + self.settle_s:
+                self.hand_filter.learn_rest()     # not ready (forces 0) until it has its frames
+                self._rest_started = True
+            return
+        if self.hand_filter.ready:
             self._start()
+        elif waited > self.ENGAGE_EASE_S + self.settle_s + SETTLE_TIMEOUT_S:
+            print("\n  the glove did not become ready after its rest: home")
+            self.go_home()
 
     def _start(self) -> None:
         now = self.clock()
@@ -170,16 +273,23 @@ class RealTeleopSession(TeleopSession):
                                      "k_values": np.asarray(self.k_values, float),
                                      "k_hidden": not self.show_k,
                                      "time_limit_s": float(self.time_limit_s),
-                                     "teleop_pivot_offset_m": self.retargeter.offset}
+                                     "teleop_pivot_offset_m": self.retargeter.offset,
+                                     "rest_at_start": bool(self.rest_at_start),
+                                     "settle_s": float(self.settle_s) if self.rest_at_start else float("nan")}
             self._start_episode()            # his: checks the glove and cameras, resets the tick
             if not self.recorder.is_recording:
-                self._seen_pinch = False      # refused (banner says why); wait for the next gate
+                if self.phase == SETTLING:    # refused (banner says why) after engaging: home
+                    self.go_home()
+                else:
+                    self._seen_pinch = False  # refused; wait for the next gate
                 return
-        self.engaged = True                  # the clutch rises on the next tick: anchor + finger ease
+        self.engaged = True                  # (without settling) the clutch rises next tick: anchor + ease
         self.phase = RECORDING
         self.episodes_started += 1
         self._t_start = now
         self._late0 = self.hand_filter.late_ticks
+        if self.rest_at_start:
+            print(big_text("GO", GREEN))
         print("\n  episode started" + ("" if self.recorder is not None else " (practice, not recorded)"))
 
     def _check_episode(self, snap, state) -> None:
@@ -232,7 +342,7 @@ class RealTeleopSession(TeleopSession):
             self.go_home()
         elif action in ("start", "save", "save_failure"):
             self.server.banner("start: pinch + release; saved on success", "bad")
-        elif action == "engage" and self.phase == WAITING:
+        elif action == "engage" and self.phase in (WAITING, SETTLING):
             self.server.banner("pinch + release to start", "bad")
         elif action == "delete_last":
             self._delete_last()
@@ -271,6 +381,8 @@ class RealTeleopSession(TeleopSession):
                       f" {self.clock() - self._t_start:4.1f} s" + self.success.status()
         elif self.phase == WAITING:
             episode = "home: " + ("pinch+release" if self.hand_filter.ready else "glove rest...")
+        elif self.phase == SETTLING:
+            episode = "HOLD STILL: " + ("glove rest..." if self._rest_started else "settling")
         elif self.phase == DONE:
             episode = "saved: cube down, h"
         else:

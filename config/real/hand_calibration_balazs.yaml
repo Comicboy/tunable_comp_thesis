@@ -1,0 +1,27 @@
+# Where the operator's hand maps onto the robot's joints: Balázs's hand.
+# Copy of the supervisor's config/hand_calibration.yaml (same keys, read by his HandRetargeter),
+# with Balázs's own measurement; used with record_real.py --hand-calibration.
+# Measured 2026-12-05 with:  python scripts/troubleshooting/teleop_hand.py --calibrate
+#   (hand relaxed and flat, fingers together, palm down; 150 frames, pose moved < 8 deg)
+# Median raw solver output then (deg, J0 flex / J1 abd / J2 pip / J3 dip):
+#   thumb +48.6 +23.3 +5.7 +1.1 | index +17.9 +18.5 +0.6 -0.3 | middle +21.4 +8.4 -1.7 -1.8
+#   ring  +20.4  -3.6 -3.3 -2.4 | pinky +23.7 -11.9 -5.3 -3.8
+
+# Subtracted from each finger's MCP flexion, radians, thumb..pinky.
+# The thumb is 0: its joint 0 is a saddle axis, not a knuckle.
+# (Gregorio's: [0.0, 0.025, 0.086, 0.104, 0.240]; with his, Balázs's relaxed fingers were
+#  commanded 10-17 deg more flexed at the base than intended.)
+knuckle_trim: [0.000, 0.313, 0.373, 0.356, 0.414]
+
+# Thumb opposition (joint 1). Only `rest` moves; the joint's limits are the
+# other two knots. Balázs's relaxed thumb sits at +0.4067 rad (Gregorio's +0.6224).
+# output = input: no correction yet (lower output lays the thumb flatter into the palm).
+thumb_j1:
+  rest:
+    input: 0.4067
+    output: 0.4067
+
+# Per-joint travel multipliers, applied after the trim so rest stays put.
+# Kept from Gregorio's file: thumb_ip reads small from WebXR and the solver's w_couple damps it further.
+joint_gain:
+  thumb_ip: 1.4

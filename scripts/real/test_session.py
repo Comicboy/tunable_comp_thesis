@@ -9,12 +9,17 @@ test_tactile_admittance.py. His session loop, safety limiter, wrist retargeter a
 our hand filter, success check and recorders are the real ones; h5py writes to a temp folder.
 A scripted operator goes through whole episodes:
 
-  1. at home: SPACE ignored, pinch alone does not start, pinch + release starts;
+  1. at home: SPACE ignored, a 0.22 s pinch flicker (seen on the robot 2026-12-01) does not start,
+     a held pinch alone does not start, pinch held >= 0.5 s + release engages without recording;
+     the glove rest is relearned at the operator's pose after the ease-in + settle_s, then
+     recording starts (rest_at_start, 2026-12-01); a lost hand or r while settling goes home;
   2. grasp + 17 cm lift -> saved by itself after 3 s; the file holds the demo with our keys;
   3. d deletes it; h homes; r mid-episode discards and homes; s is ignored;
   4. the time limit and a tracking loss discard and home;
   5. two more successes reach one demo per K -> finished; q quits;
-  6. K never appears on the status line.
+  6. K never appears on the status line;
+  7. the tick log (--log): one row per tick, all fields (incl. the raw glove frame, float16, and
+     the motor currents), the settling phase, and drift_report reads it.
 Prints PASS / FAIL per check; exit code 1 if any fails.
 """
 
@@ -22,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import io
 import logging
 import tempfile
@@ -41,8 +47,9 @@ from tunable_comp_real.episodes import (FORMAT, DeletableRecorder, StiffnessReco
                                         SuccessParams, demo_path)
 from tunable_comp_real.hand_driver import MeasuredWujiHand2
 from tunable_comp_real.hand_model import HandModel
-from tunable_comp_real.session import DONE, FINISHED, RECORDING, WAITING, RealTeleopSession
+from tunable_comp_real.session import DONE, FINISHED, RECORDING, SETTLING, WAITING, RealTeleopSession
 from tunable_comp_real.tactile_admittance import TactileFingertipAdmittance
+from tunable_comp_real.ticklog import DTYPES, FIELDS, TickLog
 
 DT = 0.008
 HOME = np.array([0.40, 0.0, 0.25, 0.0, 0.0, 0.0])    # TCP pose inside his default workspace box
@@ -209,7 +216,7 @@ class FakeStreamHand(MeasuredWujiHand2):
 # the scripted operator
 # ------------------------------------------------------------------------------------------------ #
 
-def operator(sess: RealTeleopSession, op: Operator, arm: FakeArm, files):
+def operator(sess: RealTeleopSession, op: Operator, arm: FakeArm, files, clock: Clock, u_ref: np.ndarray):
     def wait(cond, limit=3000):
         for _ in range(limit):
             if cond():
@@ -224,9 +231,9 @@ def operator(sess: RealTeleopSession, op: Operator, arm: FakeArm, files):
     def gate():
         yield from wait(lambda: sess.phase == WAITING and sess.hand_filter.ready)
         op.pinch = True
-        yield from ticks(25)
+        yield from ticks(80)                          # 0.64 s, longer than the 0.5 s minimum
         op.pinch = False
-        yield from ticks(5)
+        yield from wait(lambda: sess.phase == RECORDING, limit=1000)   # ease, settle, glove rest
 
     def lift():
         op.press = True
@@ -252,12 +259,29 @@ def operator(sess: RealTeleopSession, op: Operator, arm: FakeArm, files):
     yield from wait(lambda: sess.hand_filter.ready)
     neutral = np.asarray(sess.gripper.neutral_pose)
     check(np.allclose(sess.gripper._value, neutral, atol=1e-6), "at home the hand holds the neutral pose")
+    op.pinch = True                                   # the flicker from the robot log: 0.22 s
+    yield from ticks(28)
+    op.pinch = False
+    yield from ticks(20)
+    check(sess.phase == WAITING and not sess.recording, "a 0.22 s pinch flicker + release: not started")
     op.pinch = True
-    yield from ticks(40)
-    check(sess.phase == WAITING and not sess.recording, "pinch held: not started")
+    yield from ticks(80)
+    check(sess.phase == WAITING and not sess.recording, "pinch held 0.64 s: not started yet")
     op.pinch = False
     yield from ticks(5)
-    check(sess.phase == RECORDING and sess.recording and sess.engaged, "pinch + release: engaged, recording")
+    check(sess.phase == SETTLING and sess.engaged and not sess.recording and sess.hand_filter.ready,
+          "... released: engaged, settling, not recording yet")
+    t_engage = clock.t
+    yield from wait(lambda: sess.hand_filter.learning, limit=400)
+    waited = clock.t - t_engage
+    at_rest = np.asarray(sess.gripper._value).copy()
+    check(abs(waited - (sess.ENGAGE_EASE_S + sess.settle_s)) < 0.05 and not sess.recording
+          and np.allclose(at_rest, u_ref, atol=1e-6) and not np.allclose(at_rest, neutral, atol=1e-3),
+          f"rest relearned {waited:.2f} s after the release, at the operator's pose (not neutral)")
+    yield from wait(lambda: sess.phase == RECORDING, limit=400)
+    rest_s = clock.t - t_engage - waited
+    check(sess.recording and sess.engaged and sess.hand_filter.ready and 1.5 < rest_s < 2.5,
+          f"... glove ready after {rest_s:.2f} s of rest: recording")
 
     # 2. a successful lift
     yield from lift()
@@ -290,6 +314,24 @@ def operator(sess: RealTeleopSession, op: Operator, arm: FakeArm, files):
     yield from ticks(5)
     check(sess.phase == WAITING and arm.rehomes == rehomes + 2 and sess.recorder.n_saved == 0
           and not sess.recording, "r: discarded and homed")
+
+    # settling interrupted: r, then a lost right hand -> home, nothing recorded
+    for how in ("r", "lost"):
+        yield from wait(lambda: sess.phase == WAITING and sess.hand_filter.ready)
+        op.pinch = True
+        yield from ticks(80)
+        op.pinch = False
+        yield from ticks(100)
+        before = arm.rehomes
+        in_settle = sess.phase == SETTLING
+        if how == "r":
+            op.keys.append("r")
+        else:
+            op.tracked = False
+        yield from ticks(5)
+        check(in_settle and sess.phase == WAITING and arm.rehomes == before + 1 and not sess.recording
+              and sess.recorder.n_saved == 0, f"settling interrupted ({how}): home, nothing recorded")
+    rehomes = arm.rehomes - 2
 
     # 4. time limit, tracking loss
     yield from gate()
@@ -346,16 +388,35 @@ def main() -> int:
             task_cfg=task, gripper=gripper, recorder=rec, hand_retargeter=lambda joints: u_ref,
             hand_filter=filt, k_values=[150.0, 500.0], success=SuccessDetector(SuccessParams(0.5)),
             rng=np.random.default_rng(0), time_limit_s=8.0, park_s=0.02,
-            episode_attrs={"cube_spot": "test"}, clock=clock)
+            episode_attrs={"cube_spot": "test"}, clock=clock, tick_log=TickLog())
         sess.keyboard = FakeKeyboard(op)
-        arm.script = operator(sess, op, arm, files)
+        arm.script = operator(sess, op, arm, files, clock, u_ref)
         sess.prepare()
         with contextlib.redirect_stdout(out):
             sess.run()
+        log_path = sess.tick_log.save(files / "ticks.npz")
+        with np.load(log_path) as z:
+            log = {k: z[k] for k in z.files}
     text = out.getvalue()
     status_lines = [s.split("\n")[0] for s in text.split("\r") if s.startswith("[")]
     check(len(status_lines) > 0 and not any("150" in s or "500" in s or "K =" in s for s in status_lines),
           f"K never on the status line ({len(status_lines)} lines checked)")
+    n = len(log["t"])
+    check(n > 1000 and all(log[k].shape == (n, *shape) for k, shape in FIELDS.items())
+          and all(log[k].dtype == dt for k, dt in DTYPES.items()),
+          f"tick log: {n} ticks, every field with its shape (glove {log['glove'].dtype})")
+    check(np.all(np.diff(log["t"]) > 0) and set(np.unique(log["phase"])) == {0, 1, 2, 3, 4},
+          "tick log: time increasing, phases 0-4 (4 = settling)")
+    seq = log["glove_seq"][np.isfinite(log["glove_seq"])]
+    check(np.all(np.diff(seq) >= 0) and np.isfinite(log["glove"][-1]).all(),
+          "tick log: raw glove frames with their sequence numbers")
+    spec = importlib.util.spec_from_file_location("drift_report", Path(__file__).with_name("drift_report.py"))
+    drift = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(drift)
+    kinds = {k for k, _, _ in drift.segments(log, 1.0)}
+    lines = drift.report(log, 1.0)
+    check({"home", "following"} <= kinds and any("TCP measured" in line for line in lines),
+          f"drift_report reads the log (stretches: {sorted(kinds)})")
     print("RealTeleopSession in his TeleopSession loop, scripted operator:")
     for ok, msg in results:
         print(f"  [{'PASS' if ok else 'FAIL'}] {msg}")

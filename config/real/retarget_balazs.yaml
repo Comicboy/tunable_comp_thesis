@@ -1,0 +1,14 @@
+# Changes to the supervisor's finger-retargeting config (his config/retarget/adaptive_hand2_right.yaml,
+# used unchanged otherwise), for Balázs's hand. Used with record_real.py --retarget-overrides; merged
+# into his yaml at start-up (tunable_comp_real/retarget_config.py).
+#
+# Why (2026-12-05, scripts/real/retarget_replay.py on logs/real/glove/pinch_air_v2.npz): with his
+# config the robot's thumb tip stays 2-3.5 cm (centre to centre) from the index / middle tip when the
+# operator's tips touch; it sits ~2.5-3 cm short along the fingers (-z of r_wrist) and ~1 cm off in -y.
+# The solver's weights (w_pos, w_dir) and pinch thresholds change nothing (pinch mode is already at its
+# maximum weight). Replayed closest approach, pinch groups 13-77 s / 79-103 s:
+#   baseline 20-38 / 20-30 mm; this 4-18 / 2.5-11.5 mm; joint change outside pinches 9.9 deg median,
+#   19 deg 95 % (the offset moves the thumb's target 2 cm towards the fingertips in every pose).
+retarget:
+  scaling: 0.9                          # all wrist->fingertip targets in pinch mode x 0.9 (robot hand larger)
+  thumb_offset_cm: [0.0, -0.8, -1.8]    # the operator's thumb keypoints, shifted in the r_wrist frame

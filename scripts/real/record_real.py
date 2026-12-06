@@ -18,7 +18,9 @@ Episode (agreed 2026-11-26, notes_real_setup.md section 8):
   1. home: the fingers park, the arm goes to home_q, the glove relearns its rest (touch nothing
      for 2 s), a K is drawn and hidden;
   2. place the cube on its marked spot;
-  3. left pinch + release: recording starts;
+  3. left pinch held about half a second, then release: the arm and fingers engage; hold the hand
+     open and still, touching nothing, for about 4 s while the glove relearns its rest at your pose
+     (2026-12-01; --no-start-rest skips it); then recording starts;
   4. grasp and lift: once the cube is 15 cm up for 3 s the demo is saved by itself;
   5. put the cube down, let go, press h for the next episode.
 
@@ -42,6 +44,7 @@ import importlib.util
 import logging
 import math
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -61,8 +64,10 @@ from tunable_comp_real.episodes import (FORMAT, DeletableRecorder, StiffnessReco
                                         SuccessParams, demo_path, k_name)
 from tunable_comp_real.hand_driver import MeasuredWujiHand2
 from tunable_comp_real.hand_model import HandModel
+from tunable_comp_real.retarget_config import load_overrides, merged_config
 from tunable_comp_real.session import RealTeleopSession
 from tunable_comp_real.tactile_admittance import GloveCalibration, TactileFingertipAdmittance
+from tunable_comp_real.ticklog import TickLog
 from tunable_comp_real.wrist_pivot import pivot_offset
 
 
@@ -88,7 +93,8 @@ PARK_S = 1.0
 CONTROLS = """\
   Right hand   wrist drives the robot hand's wrist (relative to where you were when the clutch
                engaged), fingers drive the fingers
-  Left hand    pinch + release at home: start the episode
+  Left hand    at home: pinch, hold about half a second, release: start the episode; then hold
+               the right hand open and still, touching nothing, until recording starts (~4 s)
                pinch during an episode: freeze the arm while you reposition, release to go on
   Keyboard     h  home (next episode)      r  discard + home      d  delete the last saved demo
                a  re-anchor                g  relearn the glove rest      q  quit
@@ -118,14 +124,21 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--lift", type=float, default=0.15, help="lift of the TCP since the grasp formed [m]")
     g.add_argument("--hold", type=float, default=3.0, help="seconds grasped and lifted")
     g.add_argument("--time-limit", type=float, default=60.0, help="an episode running longer is discarded [s]")
+    g.add_argument("--settle", type=float, default=1.0,
+                   help="after the start, seconds between the fingers' 0.8 s ease-in and relearning the "
+                        "glove rest at your pose [s]")
+    g.add_argument("--no-start-rest", action="store_true",
+                   help="record right at the release, with the rest learned at home (the behaviour "
+                        "before 2026-12-01; for comparison)")
     g = ap.add_argument_group("admittance and glove")
     g.add_argument("--law", choices=("dynamic", "static"), default="dynamic")
     g.add_argument("--mass", type=float, default=AdmittanceParams.mass, help="admittance mass M [kg]")
     g.add_argument("--max-offset", type=float, default=AdmittanceParams.max_offset, help="e_max [m]")
     g.add_argument("--regions", type=Path, default=Path("config/real/glove_tip_regions.yaml"),
                    help="fingertip map (scripts/real/glove_tip_regions.py)")
-    g.add_argument("--noise-floor", type=Path, default=Path("config/real/glove_noise.npz"),
-                   help="per-cell glove floor (his glove_noise.py); used when the file exists")
+    g.add_argument("--noise-floor", type=Path, default=Path("config/real/glove_noise_v3_m100.npz"),
+                   help="per-cell glove floor (his glove_noise.py format); 'none' = no floor. Default: the "
+                        "banded glove's floor, margin 1.0 (Balázs, 2026-12-05). A missing file is refused")
     g.add_argument("--calibration", type=Path, default=Path("config/real/glove_calibration.yaml"),
                    help="glove units -> N per finger; used when the file exists, glove units otherwise")
     g.add_argument("--glove-python", type=Path, default=None,
@@ -134,9 +147,16 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--pivot", choices=("wrist", "tcp"), default="wrist",
                    help="robot point that copies your wrist: the hand's wrist (default, as the sim's "
                         "--ik_point wrist) or the pendant TCP (his original mapping)")
-    g.add_argument("--wrist-offset", type=float, default=0.0, metavar="M",
+    g.add_argument("--wrist-offset", type=float, default=0.013, metavar="M",
                    help="the hand's base (its wrist), metres out from the flange face along the flange "
-                        "axis; measure with a ruler (default 0 = the flange face)")
+                        "axis; default 0.013 = the mount measured on 2026-11-27 (0 = the flange face)")
+    g.add_argument("--hand-calibration", type=Path, default=None, metavar="YAML",
+                   help="operator calibration of the finger retargeting (knuckle trim, thumb opposition, "
+                        "joint gains), as printed by his scripts/troubleshooting/teleop_hand.py --calibrate; "
+                        "default: his config/hand_calibration.yaml (measured on Gregorio's hand)")
+    g.add_argument("--retarget-overrides", type=Path, default=None, metavar="YAML",
+                   help="keys to change in his finger-retargeting config (e.g. config/real/retarget_balazs.yaml: "
+                        "scaling, thumb_offset_cm), merged at start-up; default: his config unchanged")
     g = ap.add_argument_group("hand and cameras")
     g.add_argument("--hand-cutoff", type=float, default=0.0,
                    help="the driver's command low-pass [Hz]; 0 = off (agreed default, so the admittance "
@@ -145,8 +165,15 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--cameras", default="",
                    help="comma-separated camera names from his config/cameras.yaml; empty = all, none = none")
     g.add_argument("--yes", action="store_true", help="skip the confirmation before the arm moves")
+    g.add_argument("--log", type=Path, default=None, metavar="NPZ",
+                   help="also log every servo tick (operator input, robot output, motor currents, raw "
+                        "glove frame) from start to quit, saved here at quit; for diagnostics such as "
+                        "scripts/real/drift_report.py (about 25 MB per minute in memory)")
     common.add_hand_args(ap)
     common.add_common_args(ap, teleop=True, task=True, port=True)
+    # Standard hand current 1.5 A (Balázs 2026-12-05, cleared with Gregorio): at 1.0 A thumb, index and
+    # ring sat at the limit in nearly every hold; at 1.5 A mostly not. His driver's own default is 0.5 A.
+    ap.set_defaults(hand_current=1.5)
     return ap.parse_args()
 
 
@@ -160,10 +187,24 @@ def check_args(args, dt: float) -> str | None:
         return f"K above the stability limit {k_max:.0f} N/m at M = {args.mass} kg, dt = {dt * 1000:.0f} ms"
     if args.record and args.show_k:
         return "--show-k is for practice only: recorded demos must not know their K"
+    if not 0.0 <= args.settle <= 10.0:
+        return f"--settle {args.settle} s: expected 0..10 s"
     if args.pivot == "wrist" and not 0.0 <= args.wrist_offset <= 0.25:
         return f"--wrist-offset {args.wrist_offset} m: expected 0..0.25 m out from the flange face (metres, not mm?)"
     if getattr(args, "left", False):
         return "--left: our hand model and fingertip map are for the right Hand 2"
+    if str(args.noise_floor).lower() != "none" and not args.noise_floor.is_file():
+        return (f"--noise-floor: {args.noise_floor} not found (copy it into config/real/, or pass "
+                f"--noise-floor none to run without a floor)")
+    if args.retarget_overrides is not None:
+        if not args.retarget_overrides.is_file():
+            return f"--retarget-overrides: {args.retarget_overrides} not found"
+        try:
+            load_overrides(args.retarget_overrides)
+        except Exception as exc:  # noqa: BLE001
+            return f"--retarget-overrides: {exc}"
+    if args.hand_calibration is not None and not args.hand_calibration.is_file():
+        return f"--hand-calibration: {args.hand_calibration} not found"
     if not args.regions.is_file():
         return f"fingertip map not found: {args.regions} (scripts/real/glove_tip_regions.py writes it)"
     if not common.hand_urdf(args).is_file():
@@ -223,10 +264,14 @@ def main() -> int:
     urdf = common.hand_urdf(args)
     limits = urdf_limits(urdf)
     retarget_cfg = common.retarget_config(args)
+    overrides = load_overrides(args.retarget_overrides) if args.retarget_overrides else {}
+    if overrides:      # his yaml with our keys replaced, in a folder of ours; his file is not touched
+        retarget_cfg = merged_config(retarget_cfg, overrides, tempfile.mkdtemp(prefix="retarget_"))
     try:
         retargeter = HandRetargeter(optimizer="adaptive", limits=limits, config=retarget_cfg,
                                     hand_side=common.solve_side(args), mirror=common.mirror_left(args),
-                                    human_limits=common.human_limits(args))
+                                    human_limits=common.human_limits(args),
+                                    calibration=args.hand_calibration)    # None: his file
     except Exception as exc:  # noqa: BLE001 -- the retargeting stack reports its own reasons
         print(f"{RED}Retargeter failed to load: {exc}{RESET}")
         return 1
@@ -241,7 +286,7 @@ def main() -> int:
     # ---- glove and admittance (the glove is connected later, after the hand) -------------------------
     params = AdmittanceParams(law=args.law, mass=args.mass, max_offset=args.max_offset)
     calibration = GloveCalibration.load(args.calibration)
-    floor = args.noise_floor if args.noise_floor.is_file() else None
+    floor = None if str(args.noise_floor).lower() == "none" else args.noise_floor   # checked in check_args
     tips = FingerRegions.load(args.regions)
     glove = GloveClient(**({"python": args.glove_python} if args.glove_python else {}))
 
@@ -254,8 +299,11 @@ def main() -> int:
         "object_id": args.object, "cube_spot": args.cube_spot, "split": args.split,
         "hand_cutoff_hz": float(args.hand_cutoff),
         "hand_current_a": float(args.hand_current) if args.hand_current is not None else float("nan"),
-        "retarget_config": str(retarget_cfg),
+        "retarget_config": str(common.retarget_config(args)),
+        "retarget_overrides": str(args.retarget_overrides or ""),
+        "retarget_override_values": yaml.safe_dump(overrides, sort_keys=True) if overrides else "",
         "retarget_lp_alpha": float(lp_alpha) if lp_alpha is not None else float("nan"),
+        "hand_calibration": str(args.hand_calibration or "his config/hand_calibration.yaml"),
         "home_q": np.asarray(robot_cfg.home_q, dtype=float),
         "record_hz": float(1.0 / robot_cfg.control.record_dt),
         "teleop_pivot": args.pivot,
@@ -275,7 +323,13 @@ def main() -> int:
           f"{floor or 'none'}")
     print(f"  success       thumb + one finger > {args.contact_threshold:g} {calibration.unit}, lifted "
           f"{100 * args.lift:g} cm for {args.hold:g} s; time limit {args.time_limit:g} s")
-    print(f"  hand          driver low-pass {args.hand_cutoff:g} Hz, retargeter lp_alpha {lp_alpha}")
+    print("  start         " + ("recording at the release (rest learned at home)" if args.no_start_rest else
+                               f"engage at the release, rest relearned at your pose after {0.8 + args.settle:g} s, "
+                               "then recording"))
+    print(f"  hand          driver low-pass {args.hand_cutoff:g} Hz, retargeter lp_alpha {lp_alpha}, "
+          f"calibration {args.hand_calibration or 'his (Gregorio)'}")
+    print("  retargeting   " + ("his config, unchanged" if not overrides else
+                               "his config with " + ", ".join(f"{k.split('.', 1)[1]} = {v}" for k, v in overrides.items())))
     print("  wrist         " + (f"pivot at the hand's wrist, {1000 * args.wrist_offset:g} mm out from the flange"
                                if args.pivot == "wrist" else "pivot at the pendant TCP (his mapping)"))
     print(f"  cameras       {', '.join(camera_names) if camera_names else 'none'}")
@@ -285,6 +339,18 @@ def main() -> int:
 
     # ---- run (order as his record_grasps.py, except the glove: after the hand) ----------------------
     hand_filter = None
+    tick_log = None
+    if args.log is not None:
+        tick_log = TickLog()
+        tick_log.meta.update({"stiffness": np.asarray(args.stiffness, float), "pivot": args.pivot,
+                              "wrist_offset_m": float(args.wrist_offset), "hand_cutoff_hz": float(args.hand_cutoff),
+                              "retarget_lp_alpha": float(lp_alpha) if lp_alpha is not None else float("nan"),
+                              "rest_at_start": not args.no_start_rest, "settle_s": float(args.settle),
+                              "hand_calibration": str(args.hand_calibration or "his"),
+                              "retarget_overrides": str(args.retarget_overrides or ""),
+                              "regions": str(args.regions), "noise_floor": str(floor or ""),
+                              "hand_current_a": float(args.hand_current) if args.hand_current is not None
+                              else float("nan")})
     try:
         if rig is not None:
             rig.start(lock=True)
@@ -301,7 +367,7 @@ def main() -> int:
         # first, the glove streamed undisturbed). His record_grasps connects the glove first.
         glove.start()
         wait_for_glove(glove)
-        print(f"Glove streaming: {glove.info.get('serial')}, {glove.rate_hz:.0f} Hz.")
+        print(f"Glove streaming: {glove.info.get('serial')}, {glove.frames} frames so far.")
         hand_filter = TactileFingertipAdmittance(
             glove, gripper, model, tips, params, dt=dt, calibration=calibration,
             regions_path=args.regions, floor_path=floor,
@@ -313,7 +379,8 @@ def main() -> int:
             success=SuccessDetector(SuccessParams(contact_threshold=args.contact_threshold,
                                                   lift_m=args.lift, hold_s=args.hold)),
             rng=np.random.default_rng(args.seed), time_limit_s=args.time_limit, park_s=PARK_S,
-            show_k=args.show_k, episode_attrs=episode_attrs)
+            show_k=args.show_k, episode_attrs=episode_attrs, tick_log=tick_log,
+            rest_at_start=not args.no_start_rest, settle_s=args.settle)
         tool = getattr(arm, "_tool", None)    # the pendant's TCP offset, read by connect()
         if tool is not None:
             session.episode_attrs["tcp_offset_matrix"] = np.asarray(tool, dtype=float)
@@ -355,6 +422,8 @@ def main() -> int:
             stats = hand_filter.tick_stats()
             print(f"\nServo ticks: {stats['ticks']}, mean {1000 * stats['mean_interval']:.2f} ms, "
                   f"late (> 12 ms) {stats['late_ticks']}; hand repeated reads {gripper.repeated_reads}")
+        if tick_log is not None and len(tick_log):
+            print(f"Tick log: {len(tick_log)} ticks -> {tick_log.save(args.log)}")
         if recorder is not None:
             print(f"Demos in {folder}: {recorder.summary() if args.show_k or recorder.targets_reached else recorder.n_saved}")
         print("Disconnected.")

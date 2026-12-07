@@ -99,7 +99,7 @@ CONTROLS = """\
   Keyboard     h  home (next episode)      r  discard + home      d  delete the last saved demo
                s  save as success (glove missed the grasp)       a  re-anchor
                g  relearn the glove rest   q  quit
-  An episode ends by itself: saved once the cube is 15 cm up for 3 s (two fingertips in
+  An episode ends by itself: saved once the cube is 15 cm up for 3 s (index + middle in
   contact), discarded on the time limit or when the right hand is lost. If the cube is clearly
   up and held but nothing happens, press s. Safety is the physical e-stop; the hand has none."""
 
@@ -123,8 +123,8 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--contact-threshold", type=float, default=0.5,
                    help="fingertip force counting as contact, in the glove's force unit "
                         "(N once calibrated; glove units before: set from test grasps)")
-    g.add_argument("--contact-fingers", type=int, default=2,
-                   help="fingertips (any, thumb included) above the threshold that make a grasp")
+    g.add_argument("--grasp-fingers", default="index,middle",
+                   help="fingertips that must all be above the threshold for a grasp (2026-12-07: index,middle)")
     g.add_argument("--lift", type=float, default=0.15,
                    help="lift of the TCP above its lowest point of the episode [m]")
     g.add_argument("--hold", type=float, default=3.0, help="seconds grasped and lifted")
@@ -155,10 +155,10 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--wrist-offset", type=float, default=0.013, metavar="M",
                    help="the hand's base (its wrist), metres out from the flange face along the flange "
                         "axis; default 0.013 = the mount measured on 2026-11-27 (0 = the flange face)")
-    g.add_argument("--hand-calibration", type=Path, default=None, metavar="YAML",
-                   help="operator calibration of the finger retargeting (knuckle trim, thumb opposition, "
-                        "joint gains), as printed by his scripts/troubleshooting/teleop_hand.py --calibrate; "
-                        "default: his config/hand_calibration.yaml (measured on Gregorio's hand)")
+    g.add_argument("--hand-calibration", type=Path, default=Path("config/real/hand_calibration_balazs.yaml"),
+                   metavar="YAML",
+                   help="operator calibration of the finger retargeting (his teleop_hand.py --calibrate); default: "
+                        "Balázs's (2026-12-07); 'his' = his config/hand_calibration.yaml (measured on Gregorio's hand)")
     g.add_argument("--retarget-overrides", type=Path, default=None, metavar="YAML",
                    help="keys to change in his finger-retargeting config (e.g. config/real/retarget_balazs.yaml: "
                         "scaling, thumb_offset_cm), merged at start-up; default: his config unchanged")
@@ -167,8 +167,9 @@ def parse_args() -> argparse.Namespace:
                    help="the driver's command low-pass [Hz]; 0 = off (agreed default, so the admittance "
                         "output reaches the motors directly), 5 = his default")
     g.add_argument("--serial", default="", help="hand serial, if more than one")
-    g.add_argument("--cameras", default="",
-                   help="comma-separated camera names from his config/cameras.yaml; empty = all, none = none")
+    g.add_argument("--cameras", default="wrist",
+                   help="comma-separated camera names from his config/cameras.yaml (default: wrist only, "
+                        "2026-12-07: localised policy, the static camera is not needed); empty = all, none = none")
     g.add_argument("--yes", action="store_true", help="skip the confirmation before the arm moves")
     g.add_argument("--log", type=Path, default=None, metavar="NPZ",
                    help="also log every servo tick (operator input, robot output, motor currents, raw "
@@ -208,6 +209,8 @@ def check_args(args, dt: float) -> str | None:
             load_overrides(args.retarget_overrides)
         except Exception as exc:  # noqa: BLE001
             return f"--retarget-overrides: {exc}"
+    if str(args.hand_calibration) == "his":
+        args.hand_calibration = None                                      # his file
     if args.hand_calibration is not None and not args.hand_calibration.is_file():
         return f"--hand-calibration: {args.hand_calibration} not found"
     if not args.regions.is_file():
@@ -326,7 +329,7 @@ def main() -> int:
     print(f"  admittance    {args.law}, M {args.mass:g} kg, e_max {1000 * args.max_offset:g} mm; force in "
           f"{calibration.unit}{'' if calibration.path else ' (no calibration yet)'}; noise floor "
           f"{floor or 'none'}")
-    print(f"  success       {args.contact_fingers} fingertips > {args.contact_threshold:g} {calibration.unit}, "
+    print(f"  success       {args.grasp_fingers.replace(',', ' + ')} > {args.contact_threshold:g} {calibration.unit}, "
           f"{100 * args.lift:g} cm above the episode's lowest point for {args.hold:g} s, or s; "
           f"time limit {args.time_limit:g} s")
     print("  start         " + ("recording at the release (rest learned at home)" if args.no_start_rest else
@@ -385,7 +388,7 @@ def main() -> int:
             task_cfg=task_cfg, gripper=gripper, recorder=recorder, hand_retargeter=retarget,
             cameras=rig, hand_filter=hand_filter, k_values=[float(k) for k in args.stiffness],
             success=SuccessDetector(SuccessParams(contact_threshold=args.contact_threshold,
-                                                  contact_fingers=args.contact_fingers,
+                                                  grasp_fingers=tuple(args.grasp_fingers.split(",")),
                                                   lift_m=args.lift, hold_s=args.hold)),
             rng=np.random.default_rng(args.seed), time_limit_s=args.time_limit, park_s=PARK_S,
             show_k=args.show_k, episode_attrs=episode_attrs, tick_log=tick_log,

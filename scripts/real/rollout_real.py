@@ -40,7 +40,7 @@ Episode (mirrors the recording, notes_real_setup.md section 8):
   3. the policy's first hand command is eased in over 0.8 s (the hand starts at neutral; during
      recording it started at the operator's open pose), the glove rest is relearned at that pose
      after --settle s (as rest_at_start in the recording: HOLD STILL);
-  4. the policy runs from the first record tick; success = the recorder's rule (2 fingertips in
+  4. the policy runs from the first record tick; success = the recorder's rule (index + middle in
      contact, TCP 15 cm above the episode's lowest point for 3 s), or s; failure on f or the time
      limit;
   5. the arm holds, the fingers hold their last command: take the object, then h.
@@ -548,7 +548,7 @@ def parse_args(common) -> argparse.Namespace:
     g.add_argument("--late-limit", type=float, default=1.0, help="stop after this long without policy replies [s]")
     g.add_argument("--settle", type=float, default=1.0, help="s between the ease-in and relearning the glove rest")
     g.add_argument("--contact-threshold", type=float, default=0.5)
-    g.add_argument("--contact-fingers", type=int, default=2)
+    g.add_argument("--grasp-fingers", default="index,middle", help="as record_real.py")
     g.add_argument("--lift", type=float, default=0.15)
     g.add_argument("--hold", type=float, default=3.0)
     g = ap.add_argument_group("glove and hand (must match the recording)")
@@ -650,7 +650,7 @@ def main() -> int:
     settings = {"server": args.server, "info": info, "schedule": schedule, "seed": args.seed,
                 "env_state": env_kind, "cameras": cameras, "dataset": str(args.dataset or ""),
                 "time_limit_s": args.time_limit, "success": {"contact_threshold": args.contact_threshold,
-                "contact_fingers": args.contact_fingers, "lift_m": args.lift, "hold_s": args.hold},
+                "grasp_fingers": args.grasp_fingers, "lift_m": args.lift, "hold_s": args.hold},
                 "force_unit": calibration.unit, "glove_calibration_factors": calibration.factors.tolist(),
                 "regions": str(args.regions), "noise_floor": str(floor or ""), "hand_current_a": args.hand_current}
     print(f"\n{BOLD}Rollout{RESET}: {len(schedule)} episodes, K order {' '.join(k_name(k) for k in schedule)}\n"
@@ -693,8 +693,9 @@ def main() -> int:
         roll = Rollout(arm=arm, gripper=gripper, hand_filter=hand_filter,
                        limiter=JointLimiter(robot_cfg.safety, dt_), policy=policy, keyboard=keyboard, rig=rig,
                        cameras=cameras, env_kind=env_kind,
-                       success=SuccessDetector(SuccessParams(args.contact_threshold, args.contact_fingers,
-                                                             args.lift, args.hold)),
+                       success=SuccessDetector(SuccessParams(contact_threshold=args.contact_threshold,
+                                                             grasp_fingers=tuple(args.grasp_fingers.split(",")),
+                                                             lift_m=args.lift, hold_s=args.hold)),
                        time_limit_s=args.time_limit, settle_s=args.settle,
                        ticks_per_record=robot_cfg.control.record_decimation, dt=dt_, out_dir=out,
                        late_limit_s=args.late_limit)

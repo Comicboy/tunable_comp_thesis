@@ -93,7 +93,7 @@ class TactileFingertipAdmittance:
     TICK_KEYS = tuple(TICK_SHAPES)
     EXTRA_KEYS = ("hand_q_ref", "hand_q_cmd", "hand_dq", "tip_offset", "tip_force", "pad_normal",
                   "tip_reference_offset", "tip_command_offset", "contact_cells", "not_tip_force",
-                  "glove_age", "hand_age", "tick_interval", "tick_interval_max") + TICK_KEYS
+                  "glove_age", "hand_age", "tick_interval", "tick_interval_max", "hand_current") + TICK_KEYS
 
     def __init__(self, glove: GloveClient, hand, model: HandModel, tips: FingerRegions,
                  params: AdmittanceParams | None = None, dt: float = 1.0 / 125.0,
@@ -254,10 +254,21 @@ class TactileFingertipAdmittance:
             "hand_age": np.array([hand_age], np.float32),                        # s
             "tick_interval": np.array([self.tick_interval], np.float32),         # s, last tick
             "tick_interval_max": np.array([self._interval_max], np.float32),     # s, since the last record
+            # (20,) A, the motor currents of the last hand read (signed, as the SDK reports them;
+            # limit = --hand-current per joint): shows drive saturation (2026-12-07, Balázs).
+            # nan if the hand has not reported any.
+            "hand_current": self._currents(),
         }
         out.update(self._tick_history())                                         # (ticks_per_record, ...)
         self._interval_max = 0.0
         return out
+
+    def _currents(self) -> np.ndarray:
+        read = getattr(self.hand, "currents", None)
+        cur = read() if callable(read) else None
+        if cur is None:
+            return np.full(N_JOINTS, np.nan, np.float32)
+        return np.asarray(cur, np.float32).reshape(N_JOINTS)
 
     def attrs(self) -> dict[str, object]:
         p = self.law.p

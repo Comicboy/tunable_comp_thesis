@@ -134,6 +134,11 @@ def tactile(model: HandModel, regions: Path) -> None:
     check(set(obs) == set(filt.OBS_KEYS) and set(extra) == set(filt.EXTRA_KEYS), "recorded keys as declared")
     check(obs["tactile"].shape == (24, 32) and obs["hand_q"].shape == (20,) and extra["tip_offset"].shape == (5, 3),
           "shapes: tactile (24, 32), hand_q (20,), tip_offset (5, 3)")
+    check(extra["hand_current"].shape == (20,) and np.all(np.isnan(extra["hand_current"])),
+          "motor currents recorded as nan while the hand has not reported any")
+    filt.hand._effort = np.arange(20, dtype=float).reshape(5, 4) * 0.05     # as his driver stores them
+    check(np.allclose(filt.extra()["hand_current"], np.arange(20) * 0.05),
+          "motor currents recorded per sample, in device order (20,) A")
     status = filt.status()
     check("500" not in status and "K" not in status, f"status line without K: {status!r}")
     a = filt.attrs()

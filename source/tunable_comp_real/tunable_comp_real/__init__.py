@@ -13,7 +13,7 @@ imports nothing from Isaac Lab, so it runs in the `teleop` env. Modules:
                  TactileFingertipAdmittance: our hand_filter for his TeleopSession (glove ->
                  fingertip forces -> admittance -> command; recorded keys incl. per-tick history;
                  hidden K)
-    episodes     episode logic of the recording: success check (2 fingertips in contact, TCP 15 cm
+    episodes     episode logic of the recording: success check (index + middle in contact, TCP 15 cm
                  above the episode's lowest point for 3 s), one recorder per K with delete-last, the
                  hidden weighted K draw
     session      RealTeleopSession: his TeleopSession with our episode flow (home, pinch + release

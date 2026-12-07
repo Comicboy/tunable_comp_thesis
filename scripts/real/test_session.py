@@ -185,7 +185,8 @@ class FakeKeyboard:
 
 
 class FakeGlove:
-    """A new frame every call; `press` adds pressure on the thumb and index fingertips."""
+    """A new frame every call; `press` adds pressure on the thumb, index and middle fingertips
+    (index + middle make a grasp since 2026-12-07)."""
 
     def __init__(self, tips: FingerRegions, op: Operator) -> None:
         self.info = {"rate_hz": 117.0, "serial": "FAKE"}
@@ -194,7 +195,7 @@ class FakeGlove:
         self.rng = np.random.default_rng(0)
         self.base = self.rng.uniform(0.05, 0.2, (24, 32)).astype(np.float32)
         self.grip = np.zeros((24, 32), np.float32)
-        for name in ("thumb", "index"):
+        for name in ("thumb", "index", "middle"):
             self.grip[tips.masks[tips.names.index(name)]] = 0.15
         self.seq = 0
 

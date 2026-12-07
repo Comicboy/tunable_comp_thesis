@@ -55,6 +55,7 @@ FIELDS = {
     "glove": (24, 32),             # raw glove frame the filter last used (as recorded in demos: obs tactile)
     "glove_seq": (),               # its sequence number
     "tick_interval": (),           # s
+    "selected": (),                # press_session.py: the finger being calibrated (0 thumb .. 4 little), nan = none
 }
 
 #: Fields not stored as float64 (memory: the glove frame is 768 values per tick).

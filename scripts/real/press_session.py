@@ -1,8 +1,18 @@
 #!/usr/bin/env python3
 """Hold the hand in a fixed pose and log every tick while fingertips are pressed on a scale.
 
+    python scripts/real/press_session.py --log logs/real/calib/press_glove.npz --no-hand
     python scripts/real/press_session.py --log logs/real/calib/press_neutral.npz
     python scripts/real/press_session.py --log logs/real/calib/press_flex035.npz --pose flexed --flex 0.35
+
+--no-hand (2026-12-07, glove factors): the hand is switched off and not connected; you bend each
+finger down by hand onto a scale on a stable surface and press on the back of its last segment.
+Only the glove is read, through the same processing; joint angles and currents are logged as not
+measured (nan), so calibrate_fingertip.py fits the glove factors only. Procedure per finger: move
+the other fingers out of the way, select the finger (keys 1 thumb .. 5 little, 0 none), hands off
+the glove, g (relearn the rest), wait for "glove ready", then the presses. The selection is logged
+and calibrate_fingertip.py only counts presses of the selected finger, so a finger that lights up
+while the others are moved by hand is not taken for a press.
 
 The recording tool for the fingertip calibration (scripts/real/calibrate_fingertip.py reads its log):
 hand and glove only (no arm, no Quest), so nothing moves except the fingers to the held pose. Put
@@ -28,7 +38,7 @@ calibration factors used (meta), so the glove sums can be recovered whatever cal
 
 Pad tilt: printed at the start for fingers 2-5, the angle between each pad's normal at the pose
 and with straight fingers (= the palm normal): hold the scale's platform perpendicular to the pad,
-i.e. tilted by about that angle, and tare it in that orientation with the indenter on.
+i.e. tilted by about that angle, and tare it in that orientation.
 """
 
 from __future__ import annotations
@@ -60,6 +70,31 @@ def _load_supervisor_common():
     return module
 
 
+class NoHand:
+    """Stands in for the hand with --no-hand (hand switched off): the filter reads the glove as
+    usual; it gets the neutral pose as "measured" angles (only used by the law, which is off at
+    K = inf), commands go nowhere, currents are not measured."""
+
+    def __init__(self, model: HandModel) -> None:
+        self.model = model
+        self.neutral_pose = model.to_normalised(np.clip(np.full(20, np.radians(11.0)), model.command_lower, model.upper))
+
+    def state(self) -> np.ndarray:
+        return self.neutral_pose
+
+    def to_radians(self, u: np.ndarray) -> np.ndarray:
+        return self.model.to_radians(u)
+
+    def to_normalised(self, q: np.ndarray) -> np.ndarray:
+        return self.model.to_normalised(q)
+
+    def command(self, u: np.ndarray) -> None:
+        pass
+
+    def currents(self) -> None:
+        return None
+
+
 def held_pose(model: HandModel, neutral_u: np.ndarray, pose: str, flex: float) -> np.ndarray:
     """The pose to hold, 0..1."""
     q = model.to_radians(neutral_u)
@@ -88,7 +123,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--log", type=Path, required=True, help="tick log written at the end (npz)")
     ap.add_argument("--pose", choices=("neutral", "flexed"), default="neutral")
-    ap.add_argument("--flex", type=float, default=0.35, help="--pose flexed: bend-joint angle of fingers 2-5 [rad]")
+    ap.add_argument("--flex", type=float, default=0.5, help="--pose flexed: bend-joint angle of fingers 2-5 [rad]")
     ap.add_argument("--regions", type=Path, default=Path("config/real/glove_tip_regions.yaml"))
     ap.add_argument("--noise-floor", type=Path, default=Path("config/real/glove_noise_v3_m100.npz"))
     ap.add_argument("--calibration", type=Path, default=Path("config/real/glove_calibration.yaml"),
@@ -97,6 +132,8 @@ def main() -> int:
     ap.add_argument("--hand-cutoff", type=float, default=0.0, help="the driver's command low-pass [Hz]; 0 = off")
     ap.add_argument("--serial", default="")
     ap.add_argument("--max-minutes", type=float, default=20.0, help="stop and save after this long")
+    ap.add_argument("--no-hand", action="store_true",
+                    help="glove only: the hand is off and not connected (fingers moved by hand); --pose ignored")
     common.add_hand_args(ap)
     common.add_common_args(ap, robot=False)
     ap.set_defaults(hand_current=1.5)
@@ -123,21 +160,27 @@ def main() -> int:
     limits = urdf_limits(urdf)
     model = HandModel(urdf)
     calibration = GloveCalibration.load(args.calibration)
-    gripper = MeasuredWujiHand2(limits=limits, serial_number=args.serial, handedness=common.hand_side(args),
-                                cutoff_hz=args.hand_cutoff, effort_limit_a=float(args.hand_current))
+    gripper = (NoHand(model) if args.no_hand else
+               MeasuredWujiHand2(limits=limits, serial_number=args.serial, handedness=common.hand_side(args),
+                                 cutoff_hz=args.hand_cutoff, effort_limit_a=float(args.hand_current)))
     glove = GloveClient(**({"python": args.glove_python} if args.glove_python else {}))
     log = TickLog()
     keyboard = KeyboardReader()
     stop = {"now": False}
     signal.signal(signal.SIGINT, lambda *a: stop.__setitem__("now", True))
     try:
-        if not common.connect_hand(gripper):
-            return 1
-        u_pose = held_pose(model, np.asarray(gripper.neutral_pose, float), args.pose, args.flex)
-        q_pose = model.to_radians(u_pose)
-        print(f"Hand connected ({args.hand_current:g} A). Fingers to the {args.pose} pose"
-              + (f" (bend joints {args.flex:g} rad)" if args.pose == "flexed" else "") + "...")
-        gripper.ramp_to(u_pose, seconds=RAMP_S)
+        if args.no_hand:
+            u_pose = np.asarray(gripper.neutral_pose, float)
+            q_pose = model.to_radians(u_pose)
+            print("Glove only (--no-hand): the hand is not connected; bend the fingers by hand.")
+        else:
+            if not common.connect_hand(gripper):
+                return 1
+            u_pose = held_pose(model, np.asarray(gripper.neutral_pose, float), args.pose, args.flex)
+            q_pose = model.to_radians(u_pose)
+            print(f"Hand connected ({args.hand_current:g} A). Fingers to the {args.pose} pose"
+                  + (f" (bend joints {args.flex:g} rad)" if args.pose == "flexed" else "") + "...")
+            gripper.ramp_to(u_pose, seconds=RAMP_S)
         glove.start()                               # after the hand (see record_real.py)
         t_end = time.monotonic() + 3.0
         while time.monotonic() < t_end and glove.frames < 50 and not glove.lost:
@@ -149,31 +192,43 @@ def main() -> int:
                                           AdmittanceParams(), dt=DT, calibration=calibration,
                                           regions_path=args.regions, floor_path=floor, ticks_per_record=5)
         filt.set_stiffness(math.inf)
-        log.meta.update({"tool": "press_session", "pose": args.pose, "flex_rad": float(args.flex),
+        log.meta.update({"tool": "press_session", "no_hand": bool(args.no_hand),
+                         "pose": "by hand" if args.no_hand else args.pose, "flex_rad": float(args.flex),
                          "q_pose": q_pose, "force_unit": calibration.unit, "glove_calibration": calibration.path,
                          "glove_calibration_factors": calibration.factors, "regions": str(args.regions),
                          "noise_floor": str(floor or ""), "hand_current_a": float(args.hand_current),
                          "hand_cutoff_hz": float(args.hand_cutoff), "hand_urdf": str(urdf)})
-        tilt = pad_tilt_deg(model, q_pose)
-        print("Pad tilt from the palm normal: " + ", ".join(f"{f} {v:.0f} deg" for f, v in tilt.items())
-              + "; the thumb by eye.\nHold the platform perpendicular to the pad, tare it in that orientation "
-              "with the indenter on.")
-        print(f"{BOLD}Touch nothing: the glove learns its rest (2 s).{RESET}  Keys: g relearn the rest, q save + quit")
+        if not args.no_hand:
+            tilt = pad_tilt_deg(model, q_pose)
+            print("Pad tilt from the palm normal: " + ", ".join(f"{f} {v:.0f} deg" for f, v in tilt.items())
+                  + "; the thumb by eye.\nHold the platform perpendicular to the pad, tare it in that orientation.")
+        print(f"{BOLD}Touch nothing: the glove learns its rest (2 s).{RESET}\n  Keys: 1-5 select the finger "
+              "(thumb..little, 0 none), g relearn the rest (hands off), q save + quit")
         filt.learn_rest()
         keyboard.start()
         t0, last_print, n = time.monotonic(), 0.0, 0
         next_t = t0
         was_ready = False
+        selected = None                             # index into FINGERS, or None
         while not stop["now"] and time.monotonic() - t0 < 60 * args.max_minutes:
             u = filt.step(u_pose)
             gripper.command(u)
             cur = gripper.currents()
-            log.add(t=time.monotonic(), phase=0, engaged=0, clutch=0, hand_q_ref=filt.law.q_ref,
-                    hand_q_cmd=filt.law.q_cmd, hand_q=filt.q, hand_current=cur, force=filt.force,
-                    glove=filt.pressure, glove_seq=filt._seq, tick_interval=filt.tick_interval)
+            hand = not args.no_hand
+            log.add(t=time.monotonic(), phase=0, engaged=0, clutch=0,
+                    hand_q_ref=filt.law.q_ref if hand else None, hand_q_cmd=filt.law.q_cmd if hand else None,
+                    hand_q=filt.q if hand else None, hand_current=cur, force=filt.force,
+                    glove=filt.pressure, glove_seq=filt._seq, tick_interval=filt.tick_interval,
+                    selected=selected)
             keys = keyboard.poll()
             if "q" in keys:
                 break
+            for k in keys:
+                if k in "012345" and len(k) == 1:
+                    selected = None if k == "0" else int(k) - 1
+                    name = "none" if selected is None else FINGERS[selected]
+                    print(f"\n{BOLD}selected: {name}{RESET}" + ("" if selected is None else
+                          "  (hands off the glove, then g; presses count only on this finger)"))
             if "g" in keys:
                 filt.learn_rest()
                 print(f"\n{YELLOW}relearning the glove rest: touch nothing{RESET}")
@@ -187,10 +242,14 @@ def main() -> int:
                 parts = []
                 for i, f in enumerate(FINGERS):
                     sl = model.finger_slice(f)
+                    mark = "*" if filt.force[i] > 0.02 else " "
+                    name = f[:2].upper() if i == selected else f[:2]
+                    if args.no_hand:
+                        parts.append(f"{mark}{name} {filt.force[i]:5.2f} ({int(filt.contact_cells[i]):2d}c)")
+                        continue
                     bend = defl[sl][[0, 2, 3]] if f != "thumb" else defl[sl][[1, 2, 3]]
                     amp = np.abs(np.asarray(cur, float)[sl]).max() if cur is not None else float("nan")
-                    mark = "*" if filt.force[i] > 0.02 else " "
-                    parts.append(f"{mark}{f[:2]} {filt.force[i]:5.2f} ({int(filt.contact_cells[i]):2d}c "
+                    parts.append(f"{mark}{name} {filt.force[i]:5.2f} ({int(filt.contact_cells[i]):2d}c "
                                  f"{amp:3.1f}A {np.min(bend):+5.1f}d)")
                 print("\r  " + "  ".join(parts) + f"  [{calibration.unit}]", end="", flush=True)
             n += 1
@@ -203,10 +262,11 @@ def main() -> int:
         if len(log):
             print(f"Log: {len(log)} ticks -> {log.save(args.log)}")
             print(f"Next: python scripts/real/calibrate_fingertip.py {args.log} --dry-run   (lists the presses)")
-        try:
-            gripper.disconnect()
-        except Exception as exc:  # noqa: BLE001
-            print(f"{RED}hand disconnect failed: {exc}{RESET}")
+        if not args.no_hand:
+            try:
+                gripper.disconnect()
+            except Exception as exc:  # noqa: BLE001
+                print(f"{RED}hand disconnect failed: {exc}{RESET}")
         glove.close()
 
 

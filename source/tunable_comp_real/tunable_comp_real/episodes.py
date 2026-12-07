@@ -28,6 +28,8 @@ import numpy as np
 
 from quest_teleop2.data.recorder import EpisodeRecorder
 
+from .hand_model import FINGERS
+
 #: Stored in every file we write; a file with another value is never appended to.
 FORMAT = ("tunable_comp_real v1: actions = [arm target_q (6) | hand command 0..1 (20)]; "
           "obs/extra of TactileFingertipAdmittance in rad, m, N (or glove units)")
@@ -44,10 +46,11 @@ class SuccessParams:
     #: Fingertip force that counts as contact, in the glove's force unit (N once calibrated; the
     #: sim's perturbations used 0.5 N). Before the calibration: glove units.
     contact_threshold: float = 0.5
-    #: How many fingertips (any, thumb included) must be above the threshold for "grasped".
-    #: 2026-12-06 (Balázs): 2 of any; the earlier rule (thumb + one finger) failed whenever the
-    #: thumb's contact missed its sensed cells.
-    contact_fingers: int = 2
+    #: The fingertips that must all be above the threshold for "grasped" (names from
+    #: hand_model.FINGERS). 2026-12-07 (Balázs): index and middle, which are in secure contact in
+    #: every successful grasp; the thumb is too unpredictable to require (the first rule, thumb +
+    #: one finger, failed whenever the thumb's contact missed its sensed cells).
+    grasp_fingers: tuple[str, ...] = ("index", "middle")
     #: Lift of the TCP above the lowest TCP point of the episode, m (the object lay on the table
     #: when the hand was lowest, at the grasp).
     lift_m: float = 0.15
@@ -68,6 +71,9 @@ class SuccessDetector:
 
     def __init__(self, params: SuccessParams | None = None) -> None:
         self.p = params or SuccessParams()
+        unknown = [f for f in self.p.grasp_fingers if f not in FINGERS]
+        if unknown or not self.p.grasp_fingers:
+            raise ValueError(f"grasp fingers {self.p.grasp_fingers}: choose from {', '.join(FINGERS)}")
         self.reset()
 
     def reset(self) -> None:
@@ -82,9 +88,9 @@ class SuccessDetector:
         self._t: float | None = None
 
     def contact(self, force: np.ndarray) -> bool:
-        """At least contact_fingers fingertips above the threshold."""
+        """Every finger of grasp_fingers above the threshold."""
         F = np.asarray(force, dtype=float).reshape(5)
-        return int(np.sum(F > self.p.contact_threshold)) >= self.p.contact_fingers
+        return all(F[FINGERS.index(f)] > self.p.contact_threshold for f in self.p.grasp_fingers)
 
     def update(self, force: np.ndarray, tcp_z: float, now: float) -> bool:
         """force: the 5 fingertip forces (thumb..little); tcp_z: measured TCP height, m; now: a
@@ -117,7 +123,7 @@ class SuccessDetector:
     def attrs(self) -> dict[str, float]:
         """Per-episode attributes: the criterion and what this episode reached."""
         return {"success_contact_threshold": self.p.contact_threshold,
-                "success_contact_fingers": self.p.contact_fingers, "success_lift_m": self.p.lift_m,
+                "success_grasp_fingers": ",".join(self.p.grasp_fingers), "success_lift_m": self.p.lift_m,
                 "success_lift_reference": "lowest_tcp", "success_hold_s": self.p.hold_s,
                 "success_release_s": self.p.release_s, "max_lift_m": self.max_lift}
 

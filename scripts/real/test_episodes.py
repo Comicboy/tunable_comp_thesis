@@ -3,8 +3,9 @@
 
     python scripts/real/test_episodes.py
 
-  1. SuccessDetector (rule of 2026-12-06): no success without a grasp, with one fingertip alone,
-     or below 15 cm; two fingertips (any, no thumb needed) are a grasp; success exactly after 3 s
+  1. SuccessDetector (rule of 2026-12-07): no success without a grasp, with one fingertip alone,
+     with thumb + index or thumb + middle, or below 15 cm; index + middle are a grasp (with or
+     without the thumb); --grasp-fingers names checked; success exactly after 3 s
      grasped and >= 15 cm above the episode's lowest TCP point; a short glove dropout does not
      break the hold; letting go loses the grasp but not the reference height;
   2. draw_stiffness: a K that has all its demos is never drawn; balanced otherwise;
@@ -40,7 +41,7 @@ def check(ok: bool, text: str) -> None:
 # ------------------------------------------------------------------------------------------------ #
 
 def success() -> None:
-    print("1. SuccessDetector (15 cm above the lowest TCP point for 3 s, 2 fingertips > 0.5)")
+    print("1. SuccessDetector (15 cm above the lowest TCP point for 3 s, index + middle > 0.5)")
     dt = 0.008
     grip = np.array([1.0, 1.0, 1.0, 0.0, 0.0])
 
@@ -68,6 +69,16 @@ def success() -> None:
     det.reset()
     t, _ = run(det, 0.5, np.array([0, 1.0, 1.0, 0, 0]), 0.30)
     check(det.grasped, "index + middle without the thumb: a grasp")
+    for name, F in (("thumb + index", [1.0, 1.0, 0, 0, 0]), ("thumb + middle", [1.0, 0, 1.0, 0, 0]),
+                    ("ring + little", [0, 0, 0, 1.0, 1.0]), ("index + middle at 0.4 (below 0.5)", [0, 0.4, 0.4, 0, 0])):
+        det.reset()
+        t, hit = run(det, 5.0, np.array(F), 0.30, 0.50)
+        check(hit is None and not det.grasped, f"{name}: no grasp")
+    try:
+        SuccessDetector(SuccessParams(grasp_fingers=("indx",)))
+        check(False, "a misspelt grasp finger is refused")
+    except ValueError:
+        check(True, "a misspelt grasp finger is refused")
     det.reset()
     t, _ = run(det, 0.5, np.zeros(5), 0.35, 0.30)          # hand comes down to the object
     t, _ = run(det, 0.5, grip, 0.30, t0=t)                 # grasp at the lowest point, z = 0.30

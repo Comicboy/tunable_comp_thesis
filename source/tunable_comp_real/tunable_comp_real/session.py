@@ -20,7 +20,7 @@ with Balázs on 2026-11-26, modelled on the simulation's scripts/teleop/teleop_l
              the operator's pose and the glove folds differently (2026-12-01: the ring read 0.23
              from that move alone, for the whole episode). A lost right hand while settling goes
              home (nothing recorded). Without rest_at_start the release starts recording at once.
-  success    SuccessDetector (episodes.py): two fingertips in contact and the TCP >= 15 cm above
+  success    SuccessDetector (episodes.py): index + middle in contact and the TCP >= 15 cm above
              the episode's lowest point for 3 s -> the demo is saved by itself. Teleop stays live
              and unrecorded: put the cube down, let go, h.
   s          manual success (2026-12-06, Balázs): saves the running episode as a success when the

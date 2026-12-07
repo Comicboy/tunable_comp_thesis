@@ -10,7 +10,11 @@ finger down by hand onto a scale on a stable surface and press on the back of it
 Only the glove is read, through the same processing; joint angles and currents are logged as not
 measured (nan), so calibrate_fingertip.py fits the glove factors only. Procedure per finger: move
 the other fingers out of the way, select the finger (keys 1 thumb .. 5 little, 0 none), hands off
-the glove, g (relearn the rest), wait for "glove ready", then the presses. The selection is logged
+the glove, g (relearn the rest), wait for "glove ready", then the presses: hold each steady while
+reading the scale, release the pressure but leave the finger resting on the scale, write the level
+down, press SPACE, and only then lift the finger (2026-12-07: the mark says "a press just ended";
+scripts/real/calibrate_glove.py finds the hold before it and pairs the reading with the glove, also
+when the glove reads 0 at a light press). The selection is logged
 and calibrate_fingertip.py only counts presses of the selected finger, so a finger that lights up
 while the others are moved by hand is not taken for a press.
 
@@ -203,13 +207,16 @@ def main() -> int:
             print("Pad tilt from the palm normal: " + ", ".join(f"{f} {v:.0f} deg" for f, v in tilt.items())
                   + "; the thumb by eye.\nHold the platform perpendicular to the pad, tare it in that orientation.")
         print(f"{BOLD}Touch nothing: the glove learns its rest (2 s).{RESET}\n  Keys: 1-5 select the finger "
-              "(thumb..little, 0 none), g relearn the rest (hands off), q save + quit")
+              "(thumb..little, 0 none), g relearn the rest (hands off), SPACE after a press (released, finger "
+              "still resting on the scale, level written down; lift it afterwards), q save + quit")
         filt.learn_rest()
         keyboard.start()
         t0, last_print, n = time.monotonic(), 0.0, 0
         next_t = t0
         was_ready = False
         selected = None                             # index into FINGERS, or None
+        marks = {}                                  # finger -> number of SPACE marks
+        mark_next = 0.0                             # SPACE: 1 on the next logged tick
         while not stop["now"] and time.monotonic() - t0 < 60 * args.max_minutes:
             u = filt.step(u_pose)
             gripper.command(u)
@@ -219,10 +226,19 @@ def main() -> int:
                     hand_q_ref=filt.law.q_ref if hand else None, hand_q_cmd=filt.law.q_cmd if hand else None,
                     hand_q=filt.q if hand else None, hand_current=cur, force=filt.force,
                     glove=filt.pressure, glove_seq=filt._seq, tick_interval=filt.tick_interval,
-                    selected=selected)
+                    selected=selected, mark=mark_next)
+            mark_next = 0.0
             keys = keyboard.poll()
             if "q" in keys:
                 break
+            if " " in keys:
+                if selected is None:
+                    print(f"\n{YELLOW}mark ignored: select a finger first (1-5){RESET}")
+                else:
+                    mark_next = 1.0
+                    marks[selected] = marks.get(selected, 0) + 1
+                    print(f"\n{GREEN}press {marks[selected]} on {FINGERS[selected]} marked{RESET}: "
+                          "now lift the finger; next press when it reads 0")
             for k in keys:
                 if k in "012345" and len(k) == 1:
                     selected = None if k == "0" else int(k) - 1
@@ -230,6 +246,7 @@ def main() -> int:
                     print(f"\n{BOLD}selected: {name}{RESET}" + ("" if selected is None else
                           "  (hands off the glove, then g; presses count only on this finger)"))
             if "g" in keys:
+                mark_next = 2.0                     # logged: the rest is relearned from here (replay)
                 filt.learn_rest()
                 print(f"\n{YELLOW}relearning the glove rest: touch nothing{RESET}")
             if filt.ready and not was_ready:

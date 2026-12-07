@@ -56,6 +56,8 @@ FIELDS = {
     "glove_seq": (),               # its sequence number
     "tick_interval": (),           # s
     "selected": (),                # press_session.py: the finger being calibrated (0 thumb .. 4 little), nan = none
+    "mark": (),                    # press_session.py: 1 SPACE (pressed right after letting go: "a press ended"),
+                                   # 2 g (the glove rest is relearned from this tick on), else 0
 }
 
 #: Fields not stored as float64 (memory: the glove frame is 768 values per tick).

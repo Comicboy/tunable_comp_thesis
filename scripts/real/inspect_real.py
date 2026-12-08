@@ -99,6 +99,7 @@ def law_rerun(d, a, model: HandModel, K: float) -> dict[str, float]:
     flat = {k: v.reshape(T * n, *v.shape[2:]) for k, v in ticks.items()}
     params = AdmittanceParams(law=str(attr(a, "admittance_law", "dynamic")),
                               mass=float(attr(a, "admittance_mass", AdmittanceParams.mass)),
+                              damping_ratio=float(attr(a, "admittance_damping_ratio", 1.0)),
                               max_offset=float(attr(a, "admittance_max_offset", AdmittanceParams.max_offset)),
                               force_filter_alpha=float(attr(a, "admittance_force_filter_alpha", 1.0)),
                               ik_damping=float(attr(a, "admittance_ik_damping", AdmittanceParams.ik_damping)),

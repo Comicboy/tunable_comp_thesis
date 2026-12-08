@@ -80,6 +80,10 @@ _FONT = {
     "T": ["█████", "  █  ", "  █  ", "  █  ", "  █  "],
     "I": ["█████", "  █  ", "  █  ", "  █  ", "█████"],
     "G": [" ████", "█    ", "█  ██", "█   █", " ███ "],
+    "U": ["█   █", "█   █", "█   █", "█   █", " ███ "],
+    "C": [" ████", "█    ", "█    ", "█    ", " ████"],
+    "E": ["█████", "█    ", "████ ", "█    ", "█████"],
+    "N": ["█   █", "██  █", "█ █ █", "█  ██", "█   █"],
     " ": ["   "] * 5,
 }
 YELLOW, GREEN, RESET = "\033[1;33m", "\033[1;32m", "\033[0m"
@@ -312,7 +316,8 @@ class RealTeleopSession(TeleopSession):
     def _succeed(self, now: float, source: str = "auto") -> None:
         self.phase = DONE
         if self.recorder is None:
-            print(f"\n  SUCCESS ({source}, practice). Put the cube down, let go, h for the next episode.")
+            print(big_text("SUCCESS", GREEN))
+            print(f"  SUCCESS ({source}, practice). Put the cube down, let go, h for the next episode.")
             self.server.banner("SUCCESS", "ok")
             return
         self.recorder.set_episode_attrs(**self.success.attrs(), duration_s=now - self._t_start,
@@ -323,10 +328,12 @@ class RealTeleopSession(TeleopSession):
         n_before = self.recorder.n_saved
         self._save_episode(success=True)     # his: refuses < 10 frames, banners, haptic
         if self.recorder.n_saved > n_before:
-            print(f"\n  SUCCESS: demo saved ({self.recorder.n_saved} in the files). "
+            print(big_text("SUCCESS", GREEN))
+            print(f"  SUCCESS ({source}): demo saved ({self.recorder.n_saved} in the files). "
                   "Put the cube down, let go, h for the next episode.")
         if self.recorder.targets_reached:
             self.phase = FINISHED
+            print(big_text("DONE", GREEN))
             print(f"  every K has its demos ({self.recorder.summary()}): recording finished; "
                   "put the cube down, then q")
 

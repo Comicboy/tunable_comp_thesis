@@ -57,7 +57,9 @@ LATE_TICK_S = 0.012  # a tick this much longer than nominal counts as late in th
 
 @dataclass
 class GloveCalibration:
-    """Glove units -> force per finger: F = factor * (sum of contact pressure on the fingertip)."""
+    """Glove units -> force per finger: F = factor * (sum of contact pressure on the fingertip).
+    A factor of 0 marks a finger the glove does not sense (2026-12-08: the little finger): its force is
+    always 0, so its admittance follows the reference."""
 
     unit: str = "glove"
     factor: dict[str, float] = field(default_factory=lambda: {f: 1.0 for f in FINGERS})
@@ -65,13 +67,15 @@ class GloveCalibration:
 
     @classmethod
     def load(cls, path: str | Path | None) -> GloveCalibration:
-        """From a yaml file `unit: N` / `factor: {thumb: .., ..}`; the identity if path is None or missing."""
+        """From a yaml file `unit: N` / `factor: {thumb: .., ..}`; the identity if path is None or missing.
+        Every finger needs a factor >= 0 (0 = not sensed), at least one of them positive."""
         if path is None or not Path(path).exists():
             return cls()
         d = yaml.safe_load(Path(path).read_text()) or {}
         factor = {f: float(d.get("factor", {}).get(f, np.nan)) for f in FINGERS}
-        if any(not np.isfinite(v) or v <= 0 for v in factor.values()):
-            raise ValueError(f"{path}: needs a positive factor for every finger, got {factor}")
+        if any(not np.isfinite(v) or v < 0 for v in factor.values()) or not any(v > 0 for v in factor.values()):
+            raise ValueError(f"{path}: needs a factor >= 0 for every finger (0 = not sensed) and at least "
+                             f"one positive, got {factor}")
         return cls(unit=str(d.get("unit", "N")), factor=factor, path=str(path))
 
     @property
@@ -279,6 +283,7 @@ class TactileFingertipAdmittance:
             "admittance_law": p.law,
             "stiffness": self.law.stiffness.astype(float),
             "admittance_mass": float(p.mass),
+            "admittance_damping_ratio": float(p.damping_ratio),
             "admittance_max_offset": float(p.max_offset),
             "admittance_force_filter_alpha": float(p.force_filter_alpha),
             "admittance_ik_damping": float(p.ik_damping),

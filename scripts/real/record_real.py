@@ -120,11 +120,14 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--cube-spot", default="A", help="label of the marked cube spot, stored with every demo")
     g.add_argument("--seed", type=int, default=None, help="seed of the K draw (default: random)")
     g = ap.add_argument_group("success (the proxy of the sim's success term)")
-    g.add_argument("--contact-threshold", type=float, default=0.5,
-                   help="fingertip force counting as contact, in the glove's force unit "
-                        "(N once calibrated; glove units before: set from test grasps)")
-    g.add_argument("--grasp-fingers", default="index,middle",
-                   help="fingertips that must all be above the threshold for a grasp (2026-12-07: index,middle)")
+    g.add_argument("--contact-threshold", type=float, default=0.3,
+                   help="fingertip force counting as contact, in the glove's force unit (N once calibrated). "
+                        "Default 0.3 N (Balázs, 2026-12-08): with a fixed closure the soft K hold the index at "
+                        "0.7-2 N; the index's free-motion false readings stay below 0.1 N")
+    g.add_argument("--grasp-fingers", default="index",
+                   help="fingertips that must all be above the threshold for a grasp. Default index (Balázs, "
+                        "2026-12-08; was index,middle on 12-07): with a fixed closure the middle sits at "
+                        "0.3-0.4 N at the soft K, so index + middle never fired")
     g.add_argument("--lift", type=float, default=0.15,
                    help="lift of the TCP above its lowest point of the episode [m]")
     g.add_argument("--hold", type=float, default=3.0, help="seconds grasped and lifted")
@@ -137,13 +140,19 @@ def parse_args() -> argparse.Namespace:
                         "before 2026-12-01; for comparison)")
     g = ap.add_argument_group("admittance and glove")
     g.add_argument("--law", choices=("dynamic", "static"), default="dynamic")
-    g.add_argument("--mass", type=float, default=AdmittanceParams.mass, help="admittance mass M [kg]")
+    g.add_argument("--mass", type=float, default=0.6,
+                   help="admittance mass M [kg]; default 0.6 (Balázs, 2026-12-08; the simulation used 0.3)")
+    g.add_argument("--damping-ratio", type=float, default=2.0,
+                   help="zeta in D = 2 zeta sqrt(K M); default 2 (Balázs, 2026-12-08): at zeta 1 (simulation) a soft "
+                        "K oscillated against the prism (contact through the drive's spring + glove/motor delay); "
+                        "see AdmittanceParams.damping_ratio")
     g.add_argument("--max-offset", type=float, default=AdmittanceParams.max_offset, help="e_max [m]")
     g.add_argument("--regions", type=Path, default=Path("config/real/glove_tip_regions.yaml"),
                    help="fingertip map (scripts/real/glove_tip_regions.py)")
-    g.add_argument("--noise-floor", type=Path, default=Path("config/real/glove_noise_v3_m100.npz"),
+    g.add_argument("--noise-floor", type=Path, default=Path("config/real/glove_noise_v3_pf.npz"),
                    help="per-cell glove floor (his glove_noise.py format); 'none' = no floor. Default: the "
-                        "banded glove's floor, margin 1.0 (Balázs, 2026-12-05). A missing file is refused")
+                        "banded glove's floor with per-finger margins (thumb 1.0, index 0.7, middle 0.85, ring 0.7; "
+                        "Balázs, 2026-12-08; glove_floor_margins.py). A missing file is refused")
     g.add_argument("--calibration", type=Path, default=Path("config/real/glove_calibration.yaml"),
                    help="glove units -> N per finger; used when the file exists, glove units otherwise")
     g.add_argument("--glove-python", type=Path, default=None,
@@ -188,9 +197,13 @@ def check_args(args, dt: float) -> str | None:
     ks = [float(k) for k in args.stiffness]
     if len(set(ks)) != len(ks) or min(ks) <= 0:
         return f"--stiffness needs distinct positive values, got {ks}"
-    k_max = DynamicAdmittance(AdmittanceParams(mass=args.mass), dt).max_stable_stiffness
+    if args.damping_ratio <= 0 or args.mass <= 0:
+        return f"--mass and --damping-ratio must be positive, got {args.mass}, {args.damping_ratio}"
+    k_max = DynamicAdmittance(AdmittanceParams(mass=args.mass, damping_ratio=args.damping_ratio),
+                              dt).max_stable_stiffness
     if args.law == "dynamic" and any(not math.isinf(k) and k > k_max for k in ks):
-        return f"K above the stability limit {k_max:.0f} N/m at M = {args.mass} kg, dt = {dt * 1000:.0f} ms"
+        return (f"K above the stability limit {k_max:.0f} N/m at M = {args.mass} kg, zeta = "
+                f"{args.damping_ratio}, dt = {dt * 1000:.0f} ms")
     if args.record and args.show_k:
         return "--show-k is for practice only: recorded demos must not know their K"
     if not 0.0 <= args.settle <= 10.0:
@@ -292,7 +305,8 @@ def main() -> int:
     model = HandModel(urdf)
 
     # ---- glove and admittance (the glove is connected later, after the hand) -------------------------
-    params = AdmittanceParams(law=args.law, mass=args.mass, max_offset=args.max_offset)
+    params = AdmittanceParams(law=args.law, mass=args.mass, damping_ratio=args.damping_ratio,
+                              max_offset=args.max_offset)
     calibration = GloveCalibration.load(args.calibration)
     floor = None if str(args.noise_floor).lower() == "none" else args.noise_floor   # checked in check_args
     tips = FingerRegions.load(args.regions)
@@ -326,7 +340,8 @@ def main() -> int:
     if args.record:
         print(f"  files         {folder}/lift_K<K>.hdf5 ({args.split}), {target} demos per K wanted; "
               f"in them now: {recorder.summary()}")
-    print(f"  admittance    {args.law}, M {args.mass:g} kg, e_max {1000 * args.max_offset:g} mm; force in "
+    print(f"  admittance    {args.law}, M {args.mass:g} kg, zeta {args.damping_ratio:g}, e_max "
+          f"{1000 * args.max_offset:g} mm; force in "
           f"{calibration.unit}{'' if calibration.path else ' (no calibration yet)'}; noise floor "
           f"{floor or 'none'}")
     print(f"  success       {args.grasp_fingers.replace(',', ' + ')} > {args.contact_threshold:g} {calibration.unit}, "
@@ -353,6 +368,8 @@ def main() -> int:
         tick_log = TickLog()
         tick_log.meta.update({"stiffness": np.asarray(args.stiffness, float), "pivot": args.pivot,
                               "wrist_offset_m": float(args.wrist_offset), "hand_cutoff_hz": float(args.hand_cutoff),
+                              "admittance_law": args.law, "admittance_mass": float(args.mass),
+                              "admittance_damping_ratio": float(args.damping_ratio),
                               "retarget_lp_alpha": float(lp_alpha) if lp_alpha is not None else float("nan"),
                               "rest_at_start": not args.no_start_rest, "settle_s": float(args.settle),
                               "hand_calibration": str(args.hand_calibration or "his"),

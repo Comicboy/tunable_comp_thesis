@@ -206,7 +206,7 @@ def raw_pads(log, t, regions_file: Path) -> np.ndarray | None:
 
 
 def before_mark(t, r, k: int, k_prev: int, tol: float, abs_tol: float,
-                lookback: float = 60.0) -> tuple[int, int, float]:
+                lookback: float = 60.0, skip_lift_s: float = 0.0) -> tuple[int, int, float]:
     """(j0, j1, amplitude): the hold of the press that ended before mark k, on the raw pad signal r
     of the marked finger, searched after the previous mark k_prev (at most `lookback` s back).
     Release = the steepest drop over 0.2 s. Letting go takes a moment (the signal sags before the
@@ -219,6 +219,16 @@ def before_mark(t, r, k: int, k_prev: int, tol: float, abs_tol: float,
     rs = np.convolve(r, np.ones(w) / w, mode="same")               # 0.1 s moving average
     lo = max(int(np.searchsorted(t, t[k] - lookback)), k_prev + 1)
     hi = k - n02
+    if skip_lift_s > 0 and hi - lo > n10:
+        # the previous mark was a SPACE of this finger: the finger was lifted right after it, and lifting
+        # changes the posture, which drops the pad signal like a release (2026-12-07, run 3). Start the
+        # search after the steepest drop in the first skip_lift_s after that mark.
+        end = min(int(np.searchsorted(t, t[lo] + skip_lift_s)), hi)
+        if end - lo > n02:
+            d_lift = rs[lo + n02:end + n02] - rs[lo:end]
+            j = int(np.argmin(d_lift))
+            if d_lift[j] < -abs_tol:
+                lo = min(lo + j + n02 + n05, hi)
     if hi - lo < n10:
         return k, k, 0.0
     drop = rs[lo + n02:hi + n02] - rs[lo:hi]
@@ -242,7 +252,8 @@ def analyse_run(log_path: Path, readings: dict[str, list[float]], args, run_no: 
     t = log["t"] - log["t"][0]
     factors = (np.asarray(log["meta_glove_calibration_factors"], float)
                if "meta_glove_calibration_factors" in log.files else np.ones(len(FINGERS)))
-    S = np.nan_to_num(log["force"] / factors)
+    force = np.nan_to_num(np.asarray(log["force"], float))
+    S = np.divide(force, factors, out=np.zeros_like(force), where=factors > 0)   # factor 0 = not sensed
     sel = log["selected"] if "selected" in log.files else None
     S_det = S
     if sel is not None and np.isfinite(sel).any():
@@ -272,8 +283,9 @@ def analyse_run(log_path: Path, readings: dict[str, list[float]], args, run_no: 
             g_before = rests[rests < k]
             if len(g_before):
                 k_from = max(k_from, int(np.searchsorted(t, t[g_before[-1]] + 2.0)))
+            after_space = k_prev >= 0 and k_from == k_prev and int(sel[k_prev]) == fi
             j0, j1, amp = before_mark(t, (R if R is not None else S)[:, fi], int(k), k_from, args.plateau_tol,
-                                      args.abs_tol, args.lookback)
+                                      args.abs_tol, args.lookback, args.skip_lift if after_space else 0.0)
             k_prev = int(k)
             if amp < 2 * args.abs_tol:                              # no release found: a mark without a press
                 j1 = j0
@@ -354,6 +366,9 @@ def main() -> int:
     ap.add_argument("--model", choices=("origin", "slope"), default=None,
                     help="write --out with this model's factors (default: analysis only, nothing written)")
     ap.add_argument("--out", type=Path, default=Path("config/real/glove_calibration.yaml"))
+    ap.add_argument("--unsensed", default="", metavar="FINGERS",
+                    help="comma-separated fingers the glove does not sense: written with factor 0, so their "
+                         "force is always 0 (2026-12-08: little)")
     ap.add_argument("--figure", type=Path, default=None)
     ap.add_argument("--on", type=float, default=0.02, help="a press starts above this glove sum")
     ap.add_argument("--min-press", type=float, default=1.0, help="shortest press counted [s]")
@@ -367,6 +382,9 @@ def main() -> int:
                     help="steadiness band at least +- this many glove units (light presses near 0)")
     ap.add_argument("--lookback", type=float, default=60.0,
                     help="how far back from a SPACE mark the release is searched (never past the previous mark) [s]")
+    ap.add_argument("--skip-lift", type=float, default=8.0,
+                    help="after a SPACE of the same finger, skip the lift: the release is searched after the "
+                         "steepest drop within this many s of that mark (0 = off) [s]")
     ap.add_argument("--ignore-marks", action="store_true", help="detect presses from the glove even if marked")
     ap.add_argument("--replay", action="store_true", help="recompute the glove sums from the raw frames (see --floor-*)")
     ap.add_argument("--floor-file", type=Path, default=None, help="--replay: noise floor npz (default: the run's)")
@@ -430,25 +448,33 @@ def main() -> int:
         print("\nanalysis only: pass --model origin|slope to write the calibration")
         return 0
     key = "origin_factor" if args.model == "origin" else "slope_factor"
-    have = {f: e[key] for f, e in result.items() if key in e and np.isfinite(e[key]) and e[key] > 0}
+    unsensed = [f for f in (args.unsensed.split(",") if args.unsensed else []) if f]
+    bad = [f for f in unsensed if f not in FINGERS]
+    if bad:
+        print(f"--unsensed: unknown finger(s) {bad}, expected {FINGERS}")
+        return 1
+    have = {f: e[key] for f, e in result.items()
+            if f not in unsensed and key in e and np.isfinite(e[key]) and e[key] > 0}
     if not have:
         print(f"no finger has a {args.model} factor")
         return 1
     med = float(np.median(list(have.values())))
-    factor = {f: round(float(have.get(f, med)), 4) for f in FINGERS}
-    assumed = [f for f in FINGERS if f not in have]
+    factor = {f: 0.0 if f in unsensed else round(float(have.get(f, med)), 4) for f in FINGERS}
+    assumed = [f for f in FINGERS if f not in have and f not in unsensed]
     header = (f"# Fingertip force calibration: glove units -> N per finger (force = factor * glove sum).\n"
               f"# Written by scripts/real/calibrate_glove.py on {dt.date.today()}, model {args.model}"
               f" ({'line through 0' if args.model == 'origin' else 'slope of the line with intercept: the force is the force above F0'}).\n"
-              f"# Only `unit` and `factor` are read by the hand filter; the rest documents the fit.\n")
-    doc = {"unit": "N", "factor": factor, "assumed": assumed, "model": args.model,
+              f"# Only `unit` and `factor` are read by the hand filter; the rest documents the fit.\n"
+              f"# factor 0 = a finger the glove does not sense (--unsensed): its force is always 0.\n")
+    doc = {"unit": "N", "factor": factor, "assumed": assumed, "unsensed": unsensed, "model": args.model,
            "deadband_F0_N": {f: round(e["slope_F0_N"], 3) for f, e in result.items() if "slope_F0_N" in e},
            "runs": [{"log": a, "readings": b} for a, b in args.run],
            "replay": {"floor_file": str(args.floor_file or ""), "floor_scale": args.floor_scale} if args.replay else None,
            "fit": result}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(header + yaml.safe_dump(doc, sort_keys=False))
-    print(f"\nwrote {args.out}: factors {factor}" + (f", assumed {assumed}" if assumed else ""))
+    print(f"\nwrote {args.out}: factors {factor}" + (f", assumed {assumed}" if assumed else "")
+          + (f", not sensed (0) {unsensed}" if unsensed else ""))
     return 0
 
 

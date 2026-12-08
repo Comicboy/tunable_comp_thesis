@@ -64,6 +64,25 @@ def laws() -> None:
     e = dyn.compute(f, math.inf)
     check(np.all(e == 0.0), "K = inf: no offset")
 
+    print("1b. Overdamped law (2026-12-08: M 0.6 kg, zeta 2 / 2.5), force 1 N")
+    for z in (2.0, 2.5):
+        pz = AdmittanceParams(mass=0.6, damping_ratio=z)
+        dz = DynamicAdmittance(pz, DT, num_points=1)
+        k_lim = dz.max_stable_stiffness
+        check(k_lim > 1000, f"zeta {z}: stability limit {k_lim:.0f} N/m (above the planned K <= 400)")
+        for K in (75.0, 100.0, 200.0, 400.0):
+            dz.reset()
+            e = np.array([dz.compute(f, K)[0, 1] for _ in range(int(6.0 / DT))])
+            target = -1.0 / K
+            overshoot = max(0.0, (target - e.min()) / abs(target))
+            t90 = np.argmax(np.abs(e) >= 0.9 / K) * DT
+            check(abs(e[-1] - target) / abs(target) < 1e-3 and overshoot < 1e-6,
+                  f"zeta {z} K={K:g}: steady state {e[-1] * 1000:.2f} mm = f/K, no overshoot, 90 % after {t90:.2f} s")
+        dz.reset()                                         # just above the limit: diverges
+        e = np.array([dz.compute(f, 1.05 * k_lim)[0, 1] for _ in range(400)])
+        check(np.abs(e).max() >= 0.03 - 1e-12 or not np.isfinite(e).all(),
+              f"zeta {z}: K = 1.05 x limit diverges (to the clamp)")
+
 
 def fingertips(urdf: Path | None) -> None:
     print("2. Fingertip layer on the Hand 2 model (dynamic law, K = 500 N/m, contact point = distal COM)")

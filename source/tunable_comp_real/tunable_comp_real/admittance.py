@@ -7,7 +7,8 @@ Two layers, as in simulation:
       StaticAdmittanceController (source/tunable_comp_thesis/.../controllers/), for one hand
       (5 points) instead of N environments:
 
-          dynamic:  M e'' + D e' + K e = f,   D = 2 sqrt(K M),   semi-implicit Euler
+          dynamic:  M e'' + D e' + K e = f,   D = 2 zeta sqrt(K M),   semi-implicit Euler
+                    (zeta = 1 as in simulation; 2026-12-08: settable, see AdmittanceParams.damping_ratio)
           static:   e = f / K
 
       e = x_cmd - x_ref [m], positive along the contact force (the fingertip yields away from the
@@ -56,6 +57,12 @@ class AdmittanceParams:
     """'dynamic' (mass-spring-damper) or 'static' (e = f / K)."""
     mass: float = 0.3
     """Virtual mass M [kg] (dynamic law). Sets the speed of the response, w = sqrt(K / M)."""
+    damping_ratio: float = 1.0
+    """zeta in D = 2 zeta sqrt(K M) (dynamic law); 1 = critical, as in simulation. 2026-12-08: on the
+    real hand a soft K against the prism oscillated (contact force 0 <-> 1-2 N at ~2-3 Hz at K = 50,
+    M 0.3, zeta 1): in contact the drive's own spring K_drv adds to K, so the contact system has
+    zeta_c = zeta sqrt(K / (K + K_drv)), and the glove + motor delay (~80-110 ms) does the rest. A
+    larger zeta (and M) damps it; the steady state e = f / K is unchanged, the yield is slower."""
     max_offset: float = 0.03
     """Clamp on |e| per fingertip [m]."""
     force_filter_alpha: float = 1.0
@@ -88,10 +95,22 @@ class DynamicAdmittance:
 
     @property
     def max_stable_stiffness(self) -> float:
-        """Stiffness above which the Euler update goes unstable [N/m]: critically damped
-        semi-implicit Euler is stable while w dt < 2 (sqrt(2) - 1) = 0.83."""
-        w_max = 2.0 * (math.sqrt(2.0) - 1.0) / self.dt
-        return self.p.mass * w_max**2
+        """Stiffness above which the Euler update goes unstable [N/m]: the largest K for which the
+        update matrix of (e', e) has spectral radius < 1 (bisection). With zeta = 1 this is
+        w dt < 2 (sqrt(2) - 1) = 0.83, i.e. M (0.83 / dt)^2; more damping lowers it."""
+        M, z, dt = self.p.mass, self.p.damping_ratio, self.dt
+
+        def stable(K: float) -> bool:
+            D = 2.0 * z * math.sqrt(K * M)
+            A = np.array([[1.0 - dt * D / M, -dt * K / M],
+                          [dt * (1.0 - dt * D / M), 1.0 - dt * dt * K / M]])   # (e', e) -> next
+            return float(np.max(np.abs(np.linalg.eigvals(A)))) < 1.0
+
+        lo, hi = 1e-3, 1e8
+        for _ in range(120):
+            mid = math.sqrt(lo * hi)
+            lo, hi = (mid, hi) if stable(mid) else (lo, mid)
+        return lo
 
     def reset(self) -> None:
         self._e[:] = 0.0
@@ -111,7 +130,7 @@ class DynamicAdmittance:
 
         # semi-implicit Euler: velocity first, then position with the NEW velocity
         M = self.p.mass
-        D = 2.0 * np.sqrt(K * M)  # critical damping with zeta = 1, follows K automatically
+        D = 2.0 * self.p.damping_ratio * np.sqrt(K * M)  # zeta = 1: critical; follows K automatically
         e_ddot = (self._f_filt - D * self._e_dot - K * self._e) / M
         self._e_dot = self._e_dot + self.dt * e_ddot
         self._e = self._e + self.dt * self._e_dot

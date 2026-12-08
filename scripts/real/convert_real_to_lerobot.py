@@ -54,7 +54,8 @@ from tunable_comp_real.policy_io import (ENV_STATES, STATE_DIM, JointRange, acti
 
 #: Demo attributes that must agree between all converted demos (unless --allow-mixed).
 MUST_MATCH = ("force_unit", "glove_calibration_factors", "glove_regions_sha1", "glove_noise_floor",
-              "admittance_law", "admittance_max_offset", "hand_q_lower", "hand_q_upper")
+              "admittance_law", "admittance_max_offset", "admittance_mass", "admittance_damping_ratio",
+              "hand_q_lower", "hand_q_upper")
 OBS = ("joint_pos", "joint_vel", "hand_q", "fingertip_force", "stiffness")
 
 

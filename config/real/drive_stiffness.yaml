@@ -1,0 +1,38 @@
+# Fingertip drive stiffness K_drv of the Wuji Hand 2 (k_p 3, k_d 0.1, 1.5 A), along the pad normal [N/m].
+# Summary written by hand on 2026-12-08 (Balazs + Claude); nothing reads this file, it documents the value
+# used to choose K (K well below K_drv, so the admittance and not the drives sets the rendered stiffness:
+# K_r = (1/K + 1/K_drv)^-1).
+#
+# Two independent estimates, both with the calibrated glove (map v3b, floor glove_noise_v3_pf.npz,
+# glove_calibration.yaml) as the force sensor:
+#  1. presses with a flat rigid object on the pad (the contact of the part-A calibration), hand holding
+#     press_session.py --pose flexed (bend joints 0.5 rad, thumb at its grasp pose 45/-20/5/5 deg),
+#     logs/real/calib/press_drive3.npz; fingertip push-in along the pad normal from the unloaded pose
+#     after g (hand model, distal COM) against the glove force, presses the glove read fully;
+#  2. the fingertip-grip lifts at K = inf (logs/real/glove/lifts_v5.npz): glove force against how far the
+#     drive let the fingertip lag behind its command along the pad normal, over the lift holds.
+# Fingertip presses with a human fingertip (press_drive.npz, press_drive2.npz) were not usable: the glove
+# reading of a soft, wandering contact did not track the joint load (5-10x spread).
+#
+# Drives: every joint draws 0.103 A per degree it is pushed back (all fingers, all runs): one uniform PD
+# spring; plus static friction (Wuji: back-drive torque ~0.05 Nm), so light loads barely move a joint.
+# The per-joint fit of calibrate_fingertip.py --force-from-glove is not used: with 2-3 presses per finger
+# it is dominated by friction and single presses.
+unit: N/m
+pose: "fingers 2-5 bend joints 0.5 rad; thumb 45/-20/5/5 deg"
+working_value:
+  index: 270
+  middle: 270
+  ring: 650
+  thumb: 560
+  little: null    # not sensed
+evidence:
+  flat_object_presses_F_over_pushin:
+    index: [238, 288]          # 0.48 N / 2.0 mm, 2.77 N / 9.6 mm; slope between them 301
+    middle: [281, 285]         # 2.85 N / 10.1 mm, 2.12 N / 7.4 mm; slope 270; a 0.57 N press (89) left out: light press
+    ring: [534, 732, 680]
+    thumb: [509, 648, 520, 513]
+  lifts_v5_force_vs_lag:
+    index: 260                 # 318 samples, corr 0.65, intercept ~0
+    middle: 240                # 225 samples, corr 0.2 (lightly loaded pad)
+  presses_not_read_by_the_glove: "index: 2 of 4 object presses read ~0 N at 0.7-0.8 A (object off the cells)"

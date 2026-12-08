@@ -122,7 +122,7 @@ def joint_stiffness(model: HandModel, finger: str, rows: list[dict], F: np.ndarr
     with >= 3 usable presses: the slope of dq_j against tau_j with an intercept (2026-12-07), so a
     friction offset (a joint that only starts to move above some torque) goes into the intercept,
     not into k_j; k_j = 1 / slope. With 2 presses: the median of tau_j / dq_j. Usable: the joint is
-    not at the ends of its command range. nan where the joint barely moved (largest |dq| < min_dq),
+    held inside its command range and pressed within its URDF range. nan where the joint barely moved (largest |dq| < min_dq),
     its torques do not spread, or the slope is not positive. With return_offset also the intercepts
     [rad] (0 for the ratio)."""
     sl = model.finger_slice(finger)
@@ -134,9 +134,16 @@ def joint_stiffness(model: HandModel, finger: str, rows: list[dict], F: np.ndarr
         J = model.jacobian(q_on, finger, model.distal_com[finger])
         n = model.finger(q_on, finger).pad_normal
         tau = J.T @ (-force * n)                         # the object pushes the pad inwards
+        # usable: the joint was held inside its command range (a joint commanded at an end cannot be
+        # held there by its drive) and stayed inside its physical (URDF) range while pressed. The
+        # pressed angle may leave the command range: the thumb's MCP/IP are held at 5 deg and a pad
+        # press extends them below the 0 rad command floor, which the joint itself allows (2026-12-08).
+        q_pre = r["q_pre"][sl]
         lo, hi = model.command_lower[sl], model.upper[sl]
+        plo, phi = model.lower[sl], model.upper[sl]
         for jj in range(4):
-            if min(q_on[sl][jj] - lo[jj], hi[jj] - q_on[sl][jj]) >= 0.01:
+            if (min(q_pre[jj] - lo[jj], hi[jj] - q_pre[jj]) >= 0.01
+                    and min(q_on[sl][jj] - plo[jj], phi[jj] - q_on[sl][jj]) >= 0.01):
                 pairs[jj].append((tau[jj], dq[jj]))
     k = np.full(4, np.nan)
     off = np.full(4, np.nan)
@@ -168,11 +175,16 @@ def fingertip_stiffness(model: HandModel, q: np.ndarray, finger: str, k_joint: n
     return float(1.0 / compliance) if compliance > 0 else float("inf")
 
 
-def grasp_pose(model: HandModel, finger: str, flex: float) -> np.ndarray:
+def grasp_pose(model: HandModel, finger: str, flex: float, q_held: np.ndarray | None = None) -> np.ndarray:
     """All joints at the lower end of their command range, the finger's bend joints at `flex`
-    (fingers 2-5: joints 1, 3, 4; the thumb: its curl joints 3, 4), clipped to the range."""
+    (fingers 2-5: joints 1, 3, 4; the thumb: its curl joints 3, 4), clipped to the range.
+    The thumb with q_held (the pose press_session.py held, logged as meta q_pose; 2026-12-08: the
+    thumb's grasp pose): its angles from there, since a bend value alone does not describe a thumb grasp."""
     q = model.command_lower.copy()
     sl = model.finger_slice(finger)
+    if finger == "thumb" and q_held is not None:
+        q[sl] = np.asarray(q_held, float)[sl]
+        return np.clip(q, model.command_lower, model.upper)
     bend = (2, 3) if finger == "thumb" else (0, 2, 3)
     qf = q[sl]
     for j in bend:
@@ -186,9 +198,12 @@ def drive_only(args, model: HandModel, by_finger: dict, log) -> int:
     pressed pose (model and slope F/dx) and at the grasp-like pose; writes --out. No glove factor
     (the force is the glove's own)."""
     result = {}
-    print(f"\ndrive stiffness from the glove force (N); joints 1-4, - = did not move enough / no spread")
+    q_held = np.asarray(log["meta_q_pose"], float) if "meta_q_pose" in log.files else None
+    thumb_held = str(log["meta_thumb_pose"]) if "meta_thumb_pose" in log.files else ""
+    print(f"\ndrive stiffness from the glove force (N); joints 1-4, - = did not move enough / no spread"
+          + ("; thumb at the grasp pose it was pressed in" if thumb_held == "grasp" else ""))
     print("  finger  k_j [Nm/rad]                  offset [deg]               K_drv pressed: model / slope"
-          f"   at bend {args.grasp_flex:g} rad")
+          f"   at the grasp pose (bend {args.grasp_flex:g} rad; thumb as held)")
     for f in FINGERS:
         rows = by_finger[f]
         if len(rows) < 2:
@@ -210,8 +225,13 @@ def drive_only(args, model: HandModel, by_finger: dict, log) -> int:
         on = [r["q_on"] for r in rows if "q_on" in r]
         if on and np.isfinite(ks).any():
             entry["drive_stiffness_model_N_per_m"] = fingertip_stiffness(model, np.median(on, axis=0), f, ks)
-        entry["drive_stiffness_grasp_pose_N_per_m"] = fingertip_stiffness(model, grasp_pose(model, f, args.grasp_flex), f, ks)
-        entry["grasp_pose_flex_rad"] = args.grasp_flex
+        thumb_at_held = f == "thumb" and thumb_held == "grasp" and q_held is not None
+        qg = grasp_pose(model, f, args.grasp_flex, q_held if thumb_at_held else None)
+        entry["drive_stiffness_grasp_pose_N_per_m"] = fingertip_stiffness(model, qg, f, ks)
+        if thumb_at_held:
+            entry["grasp_pose_thumb_deg"] = np.degrees(qg[model.finger_slice("thumb")]).round(1).tolist()
+        else:
+            entry["grasp_pose_flex_rad"] = args.grasp_flex
         result[f] = entry
         print(f"  {f:6s} " + " ".join("     -" if k is None else f"{k:6.3f}" for k in entry["joint_stiffness_Nm_per_rad"])
               + "   " + " ".join("    -" if o is None else f"{o:+5.1f}" for o in entry["joint_offset_deg"])
@@ -229,7 +249,7 @@ def drive_only(args, model: HandModel, by_finger: dict, log) -> int:
               f"# Written by scripts/real/calibrate_fingertip.py --force-from-glove on {dt.date.today()} from {args.log}.\n"
               f"# k_j: slope fit of joint deflection against joint torque tau = J^T(-F n); K_drv = (n^T J K^-1 J^T n)^-1.\n")
     meta = {k: str(log[f"meta_{k}"]) for k in ("regions", "noise_floor", "glove_calibration", "pose", "flex_rad",
-                                                 "hand_current_a") if f"meta_{k}" in log.files}
+                                                 "thumb_pose", "hand_current_a") if f"meta_{k}" in log.files}
     doc = {"source_log": str(args.log), "run": meta, "fit": result}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(header + yaml.safe_dump(doc, sort_keys=False))
@@ -260,6 +280,9 @@ def main() -> int:
     ap.add_argument("--gap", type=float, default=0.15, help="dropouts shorter than this join a press [s]")
     ap.add_argument("--plateau", type=float, default=1.0, help="length of the steady window [s]")
     ap.add_argument("--pre", type=float, default=0.5, help="window before a press for the rest angles [s]")
+    ap.add_argument("--before", choices=("g", "pre"), default="g",
+                    help="unloaded reference of a press: the pose after the finger's last g (default; hands "
+                         "off) or the --pre window just before the press")
     ap.add_argument("--dry-run", action="store_true", help="list the presses only, write nothing")
     ap.add_argument("--ignore-selection", action="store_true",
                     help="detect presses on every finger even if fingers were selected with keys 1-5")
@@ -277,7 +300,8 @@ def main() -> int:
     force = log["force"]
     factors = (np.asarray(log["meta_glove_calibration_factors"], float)
                if "meta_glove_calibration_factors" in log.files else np.ones(len(FINGERS)))
-    S = np.nan_to_num(force / factors)                          # glove units per fingertip
+    force = np.nan_to_num(np.asarray(force, float))
+    S = np.divide(force, factors, out=np.zeros_like(force), where=factors > 0)   # glove units; factor 0 = not sensed
     if glove_force:
         unit = str(log["meta_force_unit"]) if "meta_force_unit" in log.files else "?"
         if unit != "N":
@@ -312,11 +336,24 @@ def main() -> int:
     if not measured_hand:
         print("hand not measured (press_session.py --no-hand): glove factors only, no drive stiffness")
     print(f"{args.log}: {t[-1]:.0f} s, {len(presses)} presses (glove sum > {args.on:g} for >= {args.min_press:g} s)")
+    rest_ticks = (np.flatnonzero(log["mark"] == 2) if "mark" in log.files and args.before == "g"
+                  else np.array([], int))
+    if len(rest_ticks):
+        print("deflections measured from the unloaded pose of each finger's last g (hands off, 0.3-1.8 s after it)")
     rows = []
     for i0, i1, fi in presses:
         f = FINGERS[fi]
         j0, j1 = steadiest(t, S[:, fi], i0, i1, args.plateau)
         pre = (t >= t[i0] - args.pre - 0.3) & (t < t[i0] - 0.3)
+        g_before = rest_ticks[rest_ticks < i0]
+        if len(g_before):
+            # 2026-12-08: the 0.5 s before the glove registers a press can already be loaded (the push
+            # starts off the cells or below the threshold), which shrinks the deflection; the pose
+            # while the glove learned its rest after g is unloaded by construction (hands off)
+            tg = t[g_before[-1]]
+            g_win = (t >= tg + 0.3) & (t < min(tg + 1.8, t[i0]))
+            if g_win.sum() >= 10:
+                pre = g_win
         s_val = float(np.median(S[j0:j1, fi]))
         others = np.delete(S[j0:j1].mean(axis=0), fi)
         row = dict(finger=f, t0=t[i0], t1=t[i1 - 1], S=s_val, F_glove=float(np.median(force[j0:j1, fi])), S_cv=float(np.std(S[j0:j1, fi]) / max(s_val, 1e-9)),

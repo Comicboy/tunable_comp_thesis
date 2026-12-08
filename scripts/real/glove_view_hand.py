@@ -234,7 +234,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--regions", type=Path, default=Path("config/real/glove_tip_regions.yaml"),
                     help="our fingertip map")
-    ap.add_argument("--noise", type=Path, default=Path("config/real/glove_noise.npz"),
+    ap.add_argument("--noise", type=Path, default=Path("config/real/glove_noise_v3_pf.npz"),
                     help="noise floor (used if the file exists)")
     ap.add_argument("--strips", type=Path, default=ROOT / "config" / "glove_regions.yaml",
                     help="map giving each finger's strip and the palm block (default: the supervisor's)")

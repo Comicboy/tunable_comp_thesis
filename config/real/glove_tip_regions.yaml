@@ -1,3 +1,6 @@
+# Map v3b (2026-12-08, Balazs): map v3 with the little finger's crease cells (17, 27) and (17, 28) moved to
+# the palm: they swing with the little finger's bending (floors 0.52 / 0.64) and gave its large false readings;
+# pen-cap scan little_scan.npz (2026-12-07). Map v3 kept as glove_tip_regions_v3.yaml.
 # Fingertip regions of the tactile glove (Hand-1 glove on the Hand 2, pulled to the fingertips),
 # as [row, col] in the glove's 24 x 32 grid. Only the five fingers drive the admittance; 'palm' holds
 # every other cell (palm and the lower phalanges) and is recorded only.
@@ -49,8 +52,6 @@ ring:
 - [22, 24]
 - [22, 25]
 little:
-- [17, 27]
-- [17, 28]
 - [17, 29]
 - [17, 30]
 - [17, 31]
@@ -779,3 +780,5 @@ palm:
 - [23, 29]
 - [23, 30]
 - [23, 31]
+- [17, 27]
+- [17, 28]

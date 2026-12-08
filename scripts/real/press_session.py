@@ -23,7 +23,10 @@ hand and glove only (no arm, no Quest), so nothing moves except the fingers to t
 the arm at home first (his scripts/go_home.py): palm down, fingertip pads facing down and free.
 
   1. the fingers ramp to the pose over 2 s: --pose neutral (his park pose, ~11 deg per joint) or
-     --pose flexed (fingers 2-5: joints 1, 3, 4 at --flex rad, spread 0; the thumb at neutral);
+     --pose flexed (fingers 2-5: joints 1, 3, 4 at --flex rad, spread 0; the thumb at its grasp pose,
+     --thumb-pose grasp: base flexion 45, opposition -20, MCP 5, IP 5 deg = the median thumb angles while
+     lifted in the fingertip-grip lifts lifts_v5 (47, -19, 1, 5 deg), MCP/IP kept off the 0 command
+     floor; 2026-12-08, so the thumb's drive stiffness is measured where it grasps);
   2. the glove learns its rest: touch nothing for 2 s;
   3. press, read, release: the terminal shows each fingertip's force, its lit cells, the largest
      motor current of its joints (A; the limit is --hand-current per joint) and how far its bend
@@ -61,6 +64,29 @@ import numpy as np
 from tunable_comp_real.hand_model import FINGERS, HandModel
 
 RED, YELLOW, GREEN, BOLD, RESET = "\033[31m", "\033[33m", "\033[32m", "\033[1m", "\033[0m"
+
+#: Block digits for the live readout of the selected finger (2026-12-08, Balázs: readable from the
+#: scale / the hand without leaning over the screen). 5 rows each.
+_DIGITS = {
+    "0": [" ██ ", "█  █", "█  █", "█  █", " ██ "], "1": ["  █ ", " ██ ", "  █ ", "  █ ", " ███"],
+    "2": ["███ ", "   █", " ██ ", "█   ", "████"], "3": ["███ ", "   █", " ██ ", "   █", "███ "],
+    "4": ["█  █", "█  █", "████", "   █", "   █"], "5": ["████", "█   ", "███ ", "   █", "███ "],
+    "6": [" ██ ", "█   ", "███ ", "█  █", " ██ "], "7": ["████", "   █", "  █ ", " █  ", " █  "],
+    "8": [" ██ ", "█  █", " ██ ", "█  █", " ██ "], "9": [" ██ ", "█  █", " ███", "   █", " ██ "],
+    ".": ["  ", "  ", "  ", "  ", "██"], "-": ["    ", "    ", "████", "    ", "    "],
+    "N": ["█   █", "██  █", "█ █ █", "█  ██", "█   █"], "A": [" ███ ", "█   █", "█████", "█   █", "█   █"],
+    " ": ["  "] * 5,
+}
+
+
+def big_digits(text: str) -> list[str]:
+    """text (characters of _DIGITS only) as 5 rows of block characters."""
+    return [" ".join(_DIGITS[c][r] for c in text) for r in range(5)]
+
+
+def current_colour(amp: float) -> str:
+    """Green below 1.0 A, yellow up to the 1.2 A guard of the protocol, red from there."""
+    return GREEN if amp < 1.0 else (YELLOW if amp < 1.2 else RED)
 DT = 0.008
 RAMP_S = 2.0
 
@@ -99,7 +125,14 @@ class NoHand:
         return None
 
 
-def held_pose(model: HandModel, neutral_u: np.ndarray, pose: str, flex: float) -> np.ndarray:
+#: Thumb grasp pose [deg] (base flexion, opposition, MCP, IP): the median thumb angles while lifted in
+#: the fingertip-grip lifts (lifts_v5, 2026-12-08: 47, -19, 1, 5), MCP/IP lifted to 5 deg so their
+#: commands stay off the 0 rad floor (joints at the ends of the command range are not fitted).
+THUMB_GRASP_DEG = (45.0, -20.0, 5.0, 5.0)
+
+
+def held_pose(model: HandModel, neutral_u: np.ndarray, pose: str, flex: float,
+              thumb_pose: str = "grasp") -> np.ndarray:
     """The pose to hold, 0..1."""
     q = model.to_radians(neutral_u)
     if pose == "flexed":
@@ -109,6 +142,8 @@ def held_pose(model: HandModel, neutral_u: np.ndarray, pose: str, flex: float) -
             qf[[0, 2, 3]] = flex
             qf[1] = 0.0
             q[sl] = qf
+        if thumb_pose == "grasp":
+            q[model.finger_slice("thumb")] = np.radians(THUMB_GRASP_DEG)
     return model.to_normalised(np.clip(q, model.command_lower, model.upper))
 
 
@@ -128,8 +163,10 @@ def main() -> int:
     ap.add_argument("--log", type=Path, required=True, help="tick log written at the end (npz)")
     ap.add_argument("--pose", choices=("neutral", "flexed"), default="neutral")
     ap.add_argument("--flex", type=float, default=0.5, help="--pose flexed: bend-joint angle of fingers 2-5 [rad]")
+    ap.add_argument("--thumb-pose", choices=("grasp", "neutral"), default="grasp",
+                    help="--pose flexed: the thumb at its grasp pose (THUMB_GRASP_DEG) or at neutral")
     ap.add_argument("--regions", type=Path, default=Path("config/real/glove_tip_regions.yaml"))
-    ap.add_argument("--noise-floor", type=Path, default=Path("config/real/glove_noise_v3_m100.npz"))
+    ap.add_argument("--noise-floor", type=Path, default=Path("config/real/glove_noise_v3_pf.npz"))
     ap.add_argument("--calibration", type=Path, default=Path("config/real/glove_calibration.yaml"),
                     help="glove units -> N (used if the file exists; the log keeps the factors either way)")
     ap.add_argument("--glove-python", type=Path, default=None)
@@ -180,10 +217,13 @@ def main() -> int:
         else:
             if not common.connect_hand(gripper):
                 return 1
-            u_pose = held_pose(model, np.asarray(gripper.neutral_pose, float), args.pose, args.flex)
+            u_pose = held_pose(model, np.asarray(gripper.neutral_pose, float), args.pose, args.flex,
+                               args.thumb_pose)
             q_pose = model.to_radians(u_pose)
             print(f"Hand connected ({args.hand_current:g} A). Fingers to the {args.pose} pose"
-                  + (f" (bend joints {args.flex:g} rad)" if args.pose == "flexed" else "") + "...")
+                  + (f" (bend joints {args.flex:g} rad, thumb {args.thumb_pose}: "
+                     + ", ".join(f"{v:.0f}" for v in np.degrees(q_pose[model.finger_slice('thumb')])) + " deg)"
+                     if args.pose == "flexed" else "") + "...")
             gripper.ramp_to(u_pose, seconds=RAMP_S)
         glove.start()                               # after the hand (see record_real.py)
         t_end = time.monotonic() + 3.0
@@ -198,6 +238,7 @@ def main() -> int:
         filt.set_stiffness(math.inf)
         log.meta.update({"tool": "press_session", "no_hand": bool(args.no_hand),
                          "pose": "by hand" if args.no_hand else args.pose, "flex_rad": float(args.flex),
+                         "thumb_pose": "by hand" if args.no_hand else args.thumb_pose,
                          "q_pose": q_pose, "force_unit": calibration.unit, "glove_calibration": calibration.path,
                          "glove_calibration_factors": calibration.factors, "regions": str(args.regions),
                          "noise_floor": str(floor or ""), "hand_current_a": float(args.hand_current),
@@ -217,10 +258,12 @@ def main() -> int:
         selected = None                             # index into FINGERS, or None
         marks = {}                                  # finger -> number of SPACE marks
         mark_next = 0.0                             # SPACE: 1 on the next logged tick
+        big_lines = 0                               # lines of the block readout on screen (redrawn in place)
         while not stop["now"] and time.monotonic() - t0 < 60 * args.max_minutes:
             u = filt.step(u_pose)
             gripper.command(u)
-            cur = gripper.currents()
+            cur = gripper.currents()                # his driver: (5, 4) A, None before the first frame
+            cur = None if cur is None else np.asarray(cur, float).reshape(-1)   # device order, 20 joints
             hand = not args.no_hand
             log.add(t=time.monotonic(), phase=0, engaged=0, clutch=0,
                     hand_q_ref=filt.law.q_ref if hand else None, hand_q_cmd=filt.law.q_cmd if hand else None,
@@ -229,6 +272,8 @@ def main() -> int:
                     selected=selected, mark=mark_next)
             mark_next = 0.0
             keys = keyboard.poll()
+            if keys:
+                big_lines = 0                       # messages follow: the next readout starts below them
             if "q" in keys:
                 break
             if " " in keys:
@@ -250,6 +295,7 @@ def main() -> int:
                 filt.learn_rest()
                 print(f"\n{YELLOW}relearning the glove rest: touch nothing{RESET}")
             if filt.ready and not was_ready:
+                big_lines = 0
                 print(f"\n{GREEN}glove ready: press{RESET}")
             was_ready = filt.ready
             now = time.monotonic()
@@ -268,7 +314,28 @@ def main() -> int:
                     amp = np.abs(np.asarray(cur, float)[sl]).max() if cur is not None else float("nan")
                     parts.append(f"{mark}{name} {filt.force[i]:5.2f} ({int(filt.contact_cells[i]):2d}c "
                                  f"{amp:3.1f}A {np.min(bend):+5.1f}d)")
-                print("\r  " + "  ".join(parts) + f"  [{calibration.unit}]", end="", flush=True)
+                small = "  " + "  ".join(parts) + f"  [{calibration.unit}]"
+                if selected is None:
+                    print("\r" + small, end="", flush=True)
+                    big_lines = 0
+                else:
+                    # the selected finger's force (and its largest joint current) in block digits,
+                    # redrawn in place: cursor up over the previous readout, each line cleared
+                    i = selected
+                    unit = calibration.unit
+                    text = (f"{filt.force[i]:4.1f} N" if unit == "N" else f"{filt.force[i]:4.2f}")
+                    rows = big_digits(text)
+                    if not args.no_hand:
+                        amp = float(np.abs(np.asarray(cur, float)[model.finger_slice(FINGERS[i])]).max())
+                        col = current_colour(amp)
+                        rows = [f"{r}      {col}{a}{RESET}" for r, a in zip(rows, big_digits(f"{amp:3.1f} A"))]
+                    lines = [f"{BOLD}{FINGERS[i].upper()}{RESET}" + ("" if args.no_hand else
+                             "   force | largest joint current (guard 1.2 A)")] + [f"  {r}" for r in rows] + [small]
+                    out = (f"\033[{big_lines}F" if big_lines else "\n")
+                    out += "".join(f"\033[2K{ln}\n" for ln in lines)
+                    sys.stdout.write(out)
+                    sys.stdout.flush()
+                    big_lines = len(lines)
             n += 1
             next_t += DT
             time.sleep(max(0.0, next_t - time.monotonic()))

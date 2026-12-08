@@ -7,6 +7,8 @@ Run in the "lerobot" conda env (LeRobot 0.6.1), with our package importable ther
     python scripts/real/convert_real_to_lerobot.py logs/real/demos/lift_K*.hdf5
     python scripts/real/convert_real_to_lerobot.py logs/real/demos/lift_K*.hdf5 --images wrist \
         --root logs/real/datasets/lift_wrist --repo-id local/ur5wuji_real_lift_wrist
+    python scripts/real/convert_real_to_lerobot.py logs/real/demos/lift_K*.hdf5 --state noforce \
+        --root logs/real/datasets/lift_noforce --repo-id local/ur5wuji_real_lift_noforce
 
 Check the files with scripts/real/inspect_real.py first. Result: a LeRobot dataset (format v3.0)
 in --root, for lerobot-train with --dataset.repo_id=<repo-id> --dataset.root=<root>. Nothing is
@@ -16,7 +18,8 @@ What goes where (tunable_comp_real/policy_io.py, shared with rollout_real.py, so
 robot build the state the same way; decided 2026-12-06):
 
     observation.state              (38)  arm q (6), arm q_dot (6), hand q measured (20, rad),
-                                         fingertip force (5), log10 K (1)
+                                         fingertip force (5), log10 K (1)   (--state full, default)
+                                   (33)  the same without the 5 forces       (--state noforce)
     observation.environment_state  (3)   TCP position (--env-state tcp, default); left out with
                                          --env-state none (then --images is needed: ACT needs one)
     observation.images.<camera>          --images wrist (or wrist,static): the recorded JPEGs,
@@ -29,7 +32,12 @@ spot); 5 scalar fingertip forces instead of 15 vector components; 25 fps (the re
 rate) instead of 50. The hand action is the command the drives received: the recorded 0..1
 action back in radians with the command range stored in each demo (no URDF needed here).
 
-Refused (each with its reason): K = inf demos, files of different splits, demos that differ in
+--state noforce (2026-12-08, Balázs): a control variant whose state has no fingertip force, so the
+command depth can only come from K (with the force, the policy can read the command off the drive
+relation without K). The forces are still recorded and checked; only the state leaves them out.
+The chosen kind is written to conversion.json, where rollout_real.py --dataset checks it.
+
+Refused (each with its reason): K = inf demos, a demo whose per-sample K differs from its K attribute, files of different splits, demos that differ in
 force unit, calibration factors, fingertip map, noise floor, admittance law or e_max (their forces
 or K are not comparable; --allow-mixed overrides), a camera not in every demo. --sources auto
 drops demos saved with the s key.
@@ -49,8 +57,9 @@ import h5py
 import numpy as np
 
 from tunable_comp_real.hand_model import FINGERS
-from tunable_comp_real.policy_io import (ENV_STATES, STATE_DIM, JointRange, action_arrays, action_names,
-                                         env_state_arrays, env_state_names, state_arrays, state_names)
+from tunable_comp_real.policy_io import (ENV_STATES, STATE_KINDS, JointRange, action_arrays, action_names,
+                                         env_state_arrays, env_state_names, state_arrays, state_dim,
+                                         state_names)
 
 #: Demo attributes that must agree between all converted demos (unless --allow-mixed).
 MUST_MATCH = ("force_unit", "glove_calibration_factors", "glove_regions_sha1", "glove_noise_floor",
@@ -80,7 +89,7 @@ def decode(blob) -> np.ndarray:
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
-def read_demo(d, env_kind: str, cameras: list[str]) -> dict:
+def read_demo(d, state_kind: str, env_kind: str, cameras: list[str]) -> dict:
     """Everything one episode needs, from one demo group."""
     a = d.attrs
     obs = {k: np.asarray(d["obs"][k][()]) for k in OBS}
@@ -89,9 +98,12 @@ def read_demo(d, env_kind: str, cameras: list[str]) -> dict:
     K = float(k_tick.flat[0])
     if not np.all(k_tick == K):
         raise ValueError("K changes within the demo")
+    k_attr = float(np.asarray(attr(a, "stiffness", np.nan)).reshape(-1)[0])
+    if K != k_attr:
+        raise ValueError(f"per-sample K {K:g} differs from the demo's K attribute {k_attr:g}")
     out = {
         "K": K, "attrs": a,
-        "state": state_arrays(obs, K),
+        "state": state_arrays(obs, K, state_kind),
         "env": env_state_arrays(extra, env_kind),
         "action": action_arrays(np.asarray(d["actions"][()]), JointRange.from_attrs(a)),
         "images": {c: d["obs"]["images"][c] for c in cameras},
@@ -110,6 +122,8 @@ def main() -> int:
     ap.add_argument("--root", type=Path, default=Path("logs/real/datasets/lift_fixed_spot"))
     ap.add_argument("--repo-id", default="local/ur5wuji_real_lift", help="dataset name (a label only)")
     ap.add_argument("--task", default="Lift the object from its marked spot 15 cm and hold it there")
+    ap.add_argument("--state", choices=tuple(STATE_KINDS), default="full",
+                    help="full (38: with the 5 fingertip forces) or noforce (33: without them)")
     ap.add_argument("--env-state", choices=tuple(ENV_STATES), default="tcp")
     ap.add_argument("--images", default="", help="cameras to include, e.g. wrist or wrist,static (default none)")
     ap.add_argument("--sources", default="auto,manual", help="success sources to keep: auto, manual or both")
@@ -166,10 +180,11 @@ def main() -> int:
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
     with h5py.File(plan[0][0], "r") as f:
-        probe = read_demo(f["data"][plan[0][1]], args.env_state, cameras)
+        probe = read_demo(f["data"][plan[0][1]], args.state, args.env_state, cameras)
         shapes = {c: decode(probe["images"][c][0]).shape for c in cameras}
     features = {
-        "observation.state": {"dtype": "float32", "shape": (STATE_DIM,), "names": state_names(hand_names)},
+        "observation.state": {"dtype": "float32", "shape": (state_dim(args.state),),
+                              "names": state_names(hand_names, args.state)},
         "action": {"dtype": "float32", "shape": (26,), "names": action_names(hand_names)},
     }
     if args.env_state != "none":
@@ -179,8 +194,9 @@ def main() -> int:
         features[f"observation.images.{c}"] = {"dtype": "image", "shape": shapes[c],
                                                "names": ["height", "width", "channels"]}
     print(f"[convert] {len(plan)} demos from {len(args.files)} files, split {splits.pop()}, {fps_} fps")
-    print(f"[convert] observation.state 38 (arm q, q_dot, hand q, {len(FINGERS)} forces, log10 K); "
-          f"environment_state {args.env_state}; images {', '.join(cameras) or 'none'}; action 26")
+    forces = f"{len(FINGERS)} forces, " if "fingertip_force" in STATE_KINDS[args.state] else "no forces, "
+    print(f"[convert] observation.state {state_dim(args.state)} ({args.state}: arm q, q_dot, hand q, {forces}"
+          f"log10 K); environment_state {args.env_state}; images {', '.join(cameras) or 'none'}; action 26")
 
     root = args.root
     if root.exists():
@@ -193,7 +209,7 @@ def main() -> int:
     sources = []
     for path, name, K, src in plan:
         with h5py.File(path, "r") as f:
-            ep = read_demo(f["data"][name], args.env_state, cameras)
+            ep = read_demo(f["data"][name], args.state, args.env_state, cameras)
             T = len(ep["action"])
             for t in range(T):
                 frame = {"observation.state": ep["state"][t], "action": ep["action"][t], "task": args.task}
@@ -209,7 +225,8 @@ def main() -> int:
     ds.finalize()
     (root / "source_episodes.json").write_text(json.dumps(sources, indent=1))
     (root / "conversion.json").write_text(json.dumps({
-        "layout": "tunable_comp_real.policy_io", "env_state": args.env_state, "images": cameras,
+        "layout": "tunable_comp_real.policy_io", "state": args.state, "state_dim": state_dim(args.state),
+        "env_state": args.env_state, "images": cameras,
         "files": [str(p) for p in args.files], "sources": sorted(keep),
         "matched_attrs": {k: np.asarray(v).tolist() for k, v in (first or {}).items()}}, indent=1, default=str))
 
@@ -222,7 +239,7 @@ def main() -> int:
     worst, worst_img, i = 0.0, 0.0, 0
     for s in sources:
         with h5py.File(s["file"], "r") as f:
-            ep = read_demo(f["data"][s["demo"]], args.env_state, cameras)
+            ep = read_demo(f["data"][s["demo"]], args.state, args.env_state, cameras)
             for t in (0, s["samples"] // 2, s["samples"] - 1):
                 item = check[i + t]
                 worst = max(worst, float(np.abs(item["observation.state"].numpy() - ep["state"][t]).max()),

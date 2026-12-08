@@ -16,6 +16,13 @@ position; the wrist camera recorded, its use in training left open):
     observation.images.<camera>          optional: the recorded JPEG frames (e.g. wrist)
     action                         (26)  [arm joint targets (6) | hand command q_cmd (20, rad)]
 
+State kinds (2026-12-08, Balázs): "full" is the layout above; "noforce" leaves out the 5 fingertip
+forces (33 numbers). Why: with the force in the state the policy can read the command off the
+drive relation (q_cmd ~ q + K_q^-1 J^T F n, no K in it; the sim's partial K-swap gain); without it,
+at a rigid object of fixed size, the command depth can only come from K. A control variant, not a
+replacement: it reproduces the demos' behaviour but cannot react to a force it does not see.
+log10 K is the last number in every kind (act_ktoken: stiffness_index = -1).
+
 Units as the simulation (rad, m, N), hand joints in the device's finger-major order
 (hand_model.FINGERS, 4 joints each). Differences from the simulation's 48 + 3:
   - fingertip force: 5 scalars (the glove measures a normal force per pad), not 15 vector
@@ -38,13 +45,37 @@ N_ARM = 6
 N_HAND = 20
 ACTION_DIM = N_ARM + N_HAND
 
-#: (name, size) of the state terms, in order.
+#: (name, size) of every state term, in order.
 STATE_TERMS = (("arm_joint_pos", N_ARM), ("arm_joint_vel", N_ARM), ("hand_joint_pos", N_HAND),
                ("fingertip_force", len(FINGERS)), ("log10_stiffness", 1))
+#: Which terms each state kind contains (always in STATE_TERMS order, log10 K always last).
+STATE_KINDS = {
+    "full": tuple(n for n, _ in STATE_TERMS),
+    "noforce": tuple(n for n, _ in STATE_TERMS if n != "fingertip_force"),
+}
+#: Size of the full state (the default kind).
 STATE_DIM = sum(n for _, n in STATE_TERMS)
 #: Environment-state choices.
 ENV_STATES = {"tcp": 3, "none": 0}
 ARM_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3")
+
+
+def _check_kind(kind: str) -> tuple[str, ...]:
+    if kind not in STATE_KINDS:
+        raise ValueError(f"unknown state kind {kind!r} (choices: {', '.join(STATE_KINDS)})")
+    return STATE_KINDS[kind]
+
+
+def state_dim(kind: str = "full") -> int:
+    """Number of state values of a state kind (full 38, noforce 33)."""
+    terms = _check_kind(kind)
+    return sum(n for name, n in STATE_TERMS if name in terms)
+
+
+def state_kind_from_dim(n: int) -> str | None:
+    """The state kind with n values (what a policy server reports as state_dim), None if none."""
+    hits = [k for k in STATE_KINDS if state_dim(k) == int(n)]
+    return hits[0] if len(hits) == 1 else None
 
 
 class JointRange:
@@ -70,11 +101,15 @@ class JointRange:
         return np.clip((np.asarray(q, dtype=float).reshape(N_HAND) - self.command_lower) / span, 0.0, 1.0)
 
 
-def state_names(hand_joint_names: list[str]) -> list[str]:
-    """Readable names of the 38 state numbers (stored in the dataset's metadata)."""
-    return ([f"{j}.pos" for j in ARM_JOINTS] + [f"{j}.vel" for j in ARM_JOINTS]
-            + [f"{j}.pos" for j in hand_joint_names] + [f"{f}.force" for f in FINGERS]
-            + ["log10_stiffness"])
+def state_names(hand_joint_names: list[str], kind: str = "full") -> list[str]:
+    """Readable names of the state numbers of a kind (stored in the dataset's metadata)."""
+    terms = _check_kind(kind)
+    names = {"arm_joint_pos": [f"{j}.pos" for j in ARM_JOINTS],
+             "arm_joint_vel": [f"{j}.vel" for j in ARM_JOINTS],
+             "hand_joint_pos": [f"{j}.pos" for j in hand_joint_names],
+             "fingertip_force": [f"{f}.force" for f in FINGERS],
+             "log10_stiffness": ["log10_stiffness"]}
+    return [n for term, _ in STATE_TERMS if term in terms for n in names[term]]
 
 
 def env_state_names(kind: str) -> list[str]:
@@ -94,25 +129,26 @@ def log10_stiffness(k: float | np.ndarray) -> np.ndarray:
     return np.log10(k)
 
 
-def state_arrays(obs: dict[str, np.ndarray], stiffness: float) -> np.ndarray:
-    """(T, 38) from a recorded demo's obs group (arrays with a leading T): joint_pos, joint_vel,
-    hand_q, fingertip_force; stiffness = the demo's K [N/m] (its per-tick obs/stiffness must agree,
-    checked by the caller)."""
+def state_arrays(obs: dict[str, np.ndarray], stiffness: float, kind: str = "full") -> np.ndarray:
+    """(T, state_dim(kind)) from a recorded demo's obs group (arrays with a leading T): joint_pos,
+    joint_vel, hand_q, fingertip_force (only read when the kind has it); stiffness = the demo's K
+    [N/m] (its per-tick obs/stiffness must agree, checked by the caller)."""
+    terms = _check_kind(kind)
     T = len(obs["joint_pos"])
-    parts = [np.asarray(obs["joint_pos"], float).reshape(T, N_ARM),
-             np.asarray(obs["joint_vel"], float).reshape(T, N_ARM),
-             np.asarray(obs["hand_q"], float).reshape(T, N_HAND),
-             np.asarray(obs["fingertip_force"], float).reshape(T, len(FINGERS)),
-             np.full((T, 1), float(log10_stiffness(stiffness)))]
-    return np.concatenate(parts, axis=1).astype(np.float32)
+    parts = {"arm_joint_pos": lambda: np.asarray(obs["joint_pos"], float).reshape(T, N_ARM),
+             "arm_joint_vel": lambda: np.asarray(obs["joint_vel"], float).reshape(T, N_ARM),
+             "hand_joint_pos": lambda: np.asarray(obs["hand_q"], float).reshape(T, N_HAND),
+             "fingertip_force": lambda: np.asarray(obs["fingertip_force"], float).reshape(T, len(FINGERS)),
+             "log10_stiffness": lambda: np.full((T, 1), float(log10_stiffness(stiffness)))}
+    return np.concatenate([parts[name]() for name, _ in STATE_TERMS if name in terms], axis=1).astype(np.float32)
 
 
 def state_now(arm_q: np.ndarray, arm_qd: np.ndarray, hand_q: np.ndarray, force: np.ndarray,
-              stiffness: float) -> np.ndarray:
-    """(38,) for one tick on the robot: the same terms as state_arrays."""
+              stiffness: float, kind: str = "full") -> np.ndarray:
+    """(state_dim(kind),) for one tick on the robot: the same terms as state_arrays."""
     obs = {"joint_pos": np.reshape(arm_q, (1, N_ARM)), "joint_vel": np.reshape(arm_qd, (1, N_ARM)),
            "hand_q": np.reshape(hand_q, (1, N_HAND)), "fingertip_force": np.reshape(force, (1, len(FINGERS)))}
-    return state_arrays(obs, stiffness)[0]
+    return state_arrays(obs, stiffness, kind)[0]
 
 
 def env_state_arrays(extra: dict[str, np.ndarray], kind: str) -> np.ndarray:

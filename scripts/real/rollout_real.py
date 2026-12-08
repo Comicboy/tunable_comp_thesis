@@ -6,7 +6,7 @@
     # 2a. offline first: the policy on recorded validation demos, no robot (does the chain agree?)
     python scripts/real/rollout_real.py --offline logs/real/demos_val/lift_K*.hdf5
     # 2b. on the robot: 5 episodes per K, K in random order, K given to the policy
-    python scripts/real/rollout_real.py --stiffness 150 500 --episodes 5 --dataset logs/real/datasets/lift_fixed_spot
+    python scripts/real/rollout_real.py --stiffness 100 175 300 --episodes 5 --dataset logs/real/datasets/k2_tcp
 
 The real counterpart of scripts/il/rollout_policy.py. As in simulation, the policy performs the
 admittance itself: its hand action is the command q_cmd, sent to the drives with no law underneath
@@ -18,6 +18,12 @@ used, so training and robot build the state identically: arm q, q_dot (RTDE), me
 (rad), fingertip force (glove -> map -> floor -> calibration, as recorded), log10 K; the TCP
 position as environment state and the camera frames (JPEG, quality 90, as recorded) if the policy
 was trained with them (read from the server's info).
+
+State kind (2026-12-08): the server's state length says which layout the policy was trained on,
+full (38, with the 5 fingertip forces) or noforce (33, without them; convert_real_to_lerobot.py
+--state noforce); --dataset also checks it against conversion.json. The glove is read, logged and
+used for the success rule in both: a noforce policy only does not get the force in its state, so
+its forces are measured exactly as the others' and the demos'.
 
 Timing (as recorded): the servo loop runs at 125 Hz, the policy at 25 Hz (every 5th tick). The
 observation of a record tick goes to the server on a worker thread, so the servo loop never waits
@@ -40,8 +46,8 @@ Episode (mirrors the recording, notes_real_setup.md section 8):
   3. the policy's first hand command is eased in over 0.8 s (the hand starts at neutral; during
      recording it started at the operator's open pose), the glove rest is relearned at that pose
      after --settle s (as rest_at_start in the recording: HOLD STILL);
-  4. the policy runs from the first record tick; success = the recorder's rule (index + middle in
-     contact, TCP 15 cm above the episode's lowest point for 3 s), or s; failure on f or the time
+  4. the policy runs from the first record tick; success = the recorder's rule (index in contact,
+     0.3 N, TCP 15 cm above the episode's lowest point for 3 s), or s; failure on f or the time
      limit;
   5. the arm holds, the fingers hold their last command: take the object, then h.
 
@@ -72,8 +78,9 @@ import numpy as np
 
 from tunable_comp_real.episodes import SuccessDetector, SuccessParams, k_name
 from tunable_comp_real.hand_model import FINGERS
-from tunable_comp_real.policy_io import (ENV_STATES, STATE_DIM, JointRange, action_arrays, env_state_arrays,
-                                         env_state_now, split_action, state_arrays, state_now)
+from tunable_comp_real.policy_io import (ENV_STATES, STATE_KINDS, JointRange, action_arrays, env_state_arrays,
+                                         env_state_now, split_action, state_arrays, state_dim, state_kind_from_dim,
+                                         state_now)
 
 RED, YELLOW, GREEN, BOLD, RESET = "\033[31m", "\033[33m", "\033[32m", "\033[1m", "\033[0m"
 ENGAGE_EASE_S = 0.8        # as his TeleopSession.ENGAGE_EASE_S
@@ -198,10 +205,11 @@ class Rollout:
     def __init__(self, *, arm, gripper, hand_filter, limiter, policy: AsyncPolicy, keyboard, rig,
                  cameras: list[str], env_kind: str, success: SuccessDetector, time_limit_s: float,
                  settle_s: float, ticks_per_record: int, dt: float, out_dir: Path, late_limit_s: float,
-                 park_s: float = PARK_S, clock=time.monotonic) -> None:
+                 park_s: float = PARK_S, clock=time.monotonic, state_kind: str = "full") -> None:
         self.arm, self.gripper, self.filt, self.limiter = arm, gripper, hand_filter, limiter
         self.policy, self.keyboard, self.rig, self.cameras = policy, keyboard, rig, cameras
         self.env_kind, self.success, self.time_limit_s, self.settle_s = env_kind, success, time_limit_s, settle_s
+        self.state_kind = state_kind          # full or noforce: what the state sent to the policy holds
         self.n, self.dt, self.out_dir, self.park_s, self.clock = ticks_per_record, dt, out_dir, park_s, clock
         self.late_limit = max(1, int(round(late_limit_s / (ticks_per_record * dt))))
         self.model = hand_filter.model
@@ -269,7 +277,7 @@ class Rollout:
 
     def _request(self, K: float, state) -> dict:
         req = {"cmd": "act", "state": state_now(state.actual_q, state.actual_qd, self.filt.q,
-                                                self.filt.force, K).tolist()}
+                                                self.filt.force, K, self.state_kind).tolist()}
         if self.env_kind != "none":
             req["env_state"] = env_state_now(state.actual_tcp_pose, self.env_kind).tolist()
         return req
@@ -471,7 +479,7 @@ def summarise(results: list[dict]) -> None:
 # ------------------------------------------------------------------------------------------------ #
 
 def offline(files: list[Path], client: PolicyClient, info: dict, env_kind: str, cameras: list[str],
-            k_override: float | None) -> int:
+            k_override: float | None, state_kind: str = "full") -> int:
     """Feeds every sample of every demo to the policy, in order (as the robot would), and compares
     its action with the recorded one. Checks the whole chain (recording -> policy_io -> server)
     without the robot; with --k, the same states at another K (a first K-swap look)."""
@@ -485,7 +493,7 @@ def offline(files: list[Path], client: PolicyClient, info: dict, env_kind: str, 
                 a = d.attrs
                 obs = {k: np.asarray(d["obs"][k][()]) for k in ("joint_pos", "joint_vel", "hand_q", "fingertip_force", "stiffness")}
                 K = float(obs["stiffness"].flat[0])
-                S = state_arrays(obs, k_override or K)
+                S = state_arrays(obs, k_override or K, state_kind)
                 E = env_state_arrays({"tcp_pose": np.asarray(d["extra"]["tcp_pose"][()])}, env_kind)
                 A = action_arrays(np.asarray(d["actions"][()]), JointRange.from_attrs(a))
                 blobs = {c: d["obs"]["images"][c] for c in cameras}
@@ -566,10 +574,13 @@ def parse_args(common) -> argparse.Namespace:
 
 
 def check_dataset(root: Path, info: dict, env_kind: str, cameras: list[str], calibration, regions: Path,
-                  floor) -> list[str]:
+                  floor, state_kind: str = "full") -> list[str]:
     """Differences between the policy's training data and this run; [] if none."""
     conv = json.loads((root / "conversion.json").read_text())
     problems = []
+    trained_kind = conv.get("state", "full")          # datasets converted before 2026-12-08: full
+    if trained_kind != state_kind:
+        problems.append(f"state: trained {trained_kind}, server expects {state_kind}")
     if conv.get("env_state") != env_kind:
         problems.append(f"environment state: trained {conv.get('env_state')}, server expects {env_kind}")
     if sorted(conv.get("images", [])) != sorted(cameras):
@@ -598,16 +609,19 @@ def main() -> int:
         print(f"{RED}No policy server at {args.server}: {exc}{RESET}\n  start scripts/il/policy_server.py first")
         return 1
     env_kind = {v: k for k, v in ENV_STATES.items()}.get(int(info.get("env_state_dim", 0)))
+    state_kind = state_kind_from_dim(int(info.get("state_dim", 0)))
     cameras = list(info.get("images", {}))
-    print(f"Policy: {info.get('policy')} {info.get('checkpoint')}\n  state {info.get('state_dim')}, env state "
-          f"{info.get('env_state_dim')} ({env_kind}), images {cameras or 'none'}, action {info.get('action_dim')}, "
-          f"chunk {info.get('chunk_size')}, ensembling {info.get('temporal_ensemble_coeff')}")
-    if info.get("state_dim") != STATE_DIM or info.get("action_dim") != 26 or env_kind is None:
-        print(f"{RED}not a policy of the real layout (state {STATE_DIM}, action 26, env state 0 or 3){RESET}")
+    print(f"Policy: {info.get('policy')} {info.get('checkpoint')}\n  state {info.get('state_dim')} ({state_kind}), "
+          f"env state {info.get('env_state_dim')} ({env_kind}), images {cameras or 'none'}, "
+          f"action {info.get('action_dim')}, chunk {info.get('chunk_size')}, "
+          f"ensembling {info.get('temporal_ensemble_coeff')}")
+    if state_kind is None or info.get("action_dim") != 26 or env_kind is None:
+        sizes = ", ".join(f"{state_dim(k)} {k}" for k in STATE_KINDS)
+        print(f"{RED}not a policy of the real layout (state {sizes}; action 26; env state 0 or 3){RESET}")
         return 1
     if args.offline:
         try:
-            return offline(args.offline, client, info, env_kind, cameras, args.k)
+            return offline(args.offline, client, info, env_kind, cameras, args.k, state_kind)
         finally:
             client.close()
 
@@ -630,11 +644,12 @@ def main() -> int:
         return 1
     calibration = GloveCalibration.load(args.calibration)
     if args.dataset is not None:
-        problems = check_dataset(args.dataset, info, env_kind, cameras, calibration, args.regions, floor)
+        problems = check_dataset(args.dataset, info, env_kind, cameras, calibration, args.regions, floor,
+                                 state_kind)
         if problems:
             print(f"{RED}This run differs from the policy's training data:{RESET}\n  " + "\n  ".join(problems))
             return 1
-        print(f"Training data {args.dataset}: env state, images, force unit, calibration, map, floor agree")
+        print(f"Training data {args.dataset}: state, env state, images, force unit, calibration, map, floor agree")
     else:
         print(f"{YELLOW}No --dataset: the glove processing is not checked against the training data{RESET}")
 
@@ -648,7 +663,7 @@ def main() -> int:
     tag = args.tag or (ckpt.parents[2].name if len(ckpt.parents) > 2 else ckpt.name)
     out = args.out or Path("logs/real/rollouts") / f"{tag}_{dt.datetime.now():%Y-%m-%d_%H-%M-%S}"
     settings = {"server": args.server, "info": info, "schedule": schedule, "seed": args.seed,
-                "env_state": env_kind, "cameras": cameras, "dataset": str(args.dataset or ""),
+                "state": state_kind, "env_state": env_kind, "cameras": cameras, "dataset": str(args.dataset or ""),
                 "time_limit_s": args.time_limit, "success": {"contact_threshold": args.contact_threshold,
                 "grasp_fingers": args.grasp_fingers, "lift_m": args.lift, "hold_s": args.hold},
                 "force_unit": calibration.unit, "glove_calibration_factors": calibration.factors.tolist(),
@@ -698,7 +713,7 @@ def main() -> int:
                                                              lift_m=args.lift, hold_s=args.hold)),
                        time_limit_s=args.time_limit, settle_s=args.settle,
                        ticks_per_record=robot_cfg.control.record_decimation, dt=dt_, out_dir=out,
-                       late_limit_s=args.late_limit)
+                       late_limit_s=args.late_limit, state_kind=state_kind)
         keyboard.start()
         roll.run(schedule, settings)
         summarise(roll.results)

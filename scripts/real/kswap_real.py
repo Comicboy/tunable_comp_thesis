@@ -77,7 +77,8 @@ from tunable_comp_real.policy_io import (N_ARM, JointRange, env_state_arrays, lo
 STATE, ENV_STATE, IMAGES = "observation.state", "observation.environment_state", "observation.images."
 TICKS = ("fingertip_force_ticks", "hand_q_ref_ticks", "hand_q_ticks", "hand_q_cmd_ticks")
 TOUCH_N = 1e-3          # [N] any recorded fingertip force above this: the demo's first contact
-LAW_CHECK_RAD = 1e-6    # the re-run at the demo's own K must reproduce the recorded command to this
+LAW_CHECK_RAD = 1e-4    # the re-run must reproduce the recorded command to this (inspect_real.py's tolerance;
+                        # the recorder stores float32, so ~1e-5 rad is the floor)
 TASK = "Lift the prism 15 cm and hold it"   # ACT ignores the task string
 TO_MM, TO_MRAD = 1000.0, 1000.0
 
@@ -257,7 +258,8 @@ def ensemble(chunks: np.ndarray, m: float) -> np.ndarray:
 # ---------------------------------------------------------------------------------------------------
 # one demo
 # ---------------------------------------------------------------------------------------------------
-def evaluate_demo(name: str, d, a, policy, ks: list[float], horizons: list[int], args, models: dict) -> dict:
+def evaluate_demo(name: str, d, a, policy, ks: list[float], horizons: list[int], args, models: dict,
+                  dt_sample: float) -> dict:
     obs = {k: read(d["obs"][k]) for k in ("joint_pos", "joint_vel", "hand_q", "fingertip_force", "stiffness")}
     extra = {k: read(d["extra"][k]) for k in ("tcp_pose", "hand_q_cmd")}
     ticks = {k: read(d["extra"][k]) for k in TICKS}
@@ -306,7 +308,7 @@ def evaluate_demo(name: str, d, a, policy, ks: list[float], horizons: list[int],
                 v[:T - h] = depth(rows[h:], ch[:T - h, h, N_ARM:], q[h:], model)
             d_pi[K][h] = v
     touch = np.nonzero((F > TOUCH_N).any(axis=1))[0]
-    return {"name": name, "model": model, "K": K_rec, "T": T, "dt": 1.0 / float(attr(a, "record_hz", 25.0)),
+    return {"name": name, "model": model, "K": K_rec, "T": T, "dt": dt_sample,
             "first": int(touch[0]) if touch.size else T, "forces": F, "law_err": law_err,
             "d_adm": d_adm, "d_pi": d_pi, "first_act": first, "ens_act": ens,
             "act_rec": np.concatenate([read(d["actions"])[:, :N_ARM], rec], axis=1), "q": q, "rows": rows}
@@ -383,11 +385,14 @@ def main(argv=None, policy=None) -> int:
           f"images {list(policy.cameras) or 'none'}, chunk {policy.chunk_size}); K given: {', '.join(f'{k:g}' for k in ks)}")
     for path in args.demos:
         with h5py.File(path, "r") as f:
-            splits.add(str(attr(f.attrs, "split", "train")))
-            names = sorted(f["data"].keys(), key=lambda s: int(s.split("_")[-1]))
+            fa = f["data"].attrs                            # the recorder keeps split and env_args here
+            splits.add(str(attr(fa, "split", "?")))
+            env = json.loads(attr(fa, "env_args", "{}") or "{}").get("env_kwargs", {})
+            dt_sample = 1.0 / float(env.get("action_hz", 25.0))
+            names = sorted((k for k in f["data"].keys() if k.startswith("demo_")), key=lambda s: int(s.split("_")[1]))
             for name in names:
                 d = f["data"][name]
-                per_demo.append(evaluate_demo(name, d, d.attrs, policy, ks, horizons, args, models))
+                per_demo.append(evaluate_demo(name, d, d.attrs, policy, ks, horizons, args, models, dt_sample))
             print(f"[kswap] {path}: {len(names)} demos at K = {per_demo[-1]['K']:g} done")
     if len(splits) > 1:
         raise SystemExit(f"demo files from different splits: {sorted(splits)}")

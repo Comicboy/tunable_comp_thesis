@@ -49,6 +49,22 @@ Reported (index and middle are the fingers under test; thumb at its 0 deg floor,
   - --horizon h ...: chunk element h predicted at s_t against the law's change at t + h (later actions of
     the chunk; for the perturbation windows). Default 0 = the first action only.
 
+Two references added 2026-12-09 (Balázs), after the first results (notes_real_setup.md 10.9, "the three
+rules"): every demo state comes with its own K and the force belonging to it, and three rules fit such
+data exactly: (a) the controller, c = p - F/K (g = 1); (b) K as a group label, the command of the K group
+whatever the state (g well below 1, the force differs between the groups); (c) the drives' spring,
+c = F/K_drv (g = 0). The K swap alone cannot separate them all, so:
+  1. DATA REFERENCE, "rule (b)" column: D_data = median recorded command depth of the demos at K_b minus that
+     at K_a (same finger, same window), and the gain a policy following rule (b) exactly would get,
+     g_b = D_data * sum(D_adm) / sum(D_adm^2). A policy's g read against g_b says whether it learned what
+     the demos show; g against 1 whether it learned the law.
+  2. FORCE SWAP (policies with the force in their state; --force-delta, --force-fingers): K and the state
+     fixed, only one finger's force input raised by dF; the slope of that finger's command depth,
+         dd/dF = -1000/K mm/N (rule (a): more force, yield more)   0 (rule (b))   +1000/K_drv (rule (c))
+     -- opposite signs, and under (a) 3x steeper at K = 100 than at 300. Separates (a) from (c), which the
+     K swap cannot. The references are steady-state slopes (the law reaches them after 0.4-0.7 s), so the
+     sign and the K ratio are the clear-cut parts; --horizon shows later chunk elements too.
+
     python scripts/real/kswap_real.py \\
         --policy logs/real/train/k2_tcp_s1000/checkpoints/last/pretrained_model \\
         --demos logs/real/demos_val/lift_K100.hdf5 logs/real/demos_val/lift_K175.hdf5 logs/real/demos_val/lift_K300.hdf5 \\
@@ -81,6 +97,7 @@ LAW_CHECK_RAD = 1e-4    # the re-run must reproduce the recorded command to this
                         # the recorder stores float32, so ~1e-5 rad is the floor)
 TASK = "Lift the prism 15 cm and hold it"   # ACT ignores the task string
 TO_MM, TO_MRAD = 1000.0, 1000.0
+K_DRV = 270.0          # [N/m] drive stiffness at the index/middle fingertip (notes 10.2): rule (c)'s reference slope
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -307,8 +324,29 @@ def evaluate_demo(name: str, d, a, policy, ks: list[float], horizons: list[int],
                 # chunk element h predicted at t, compared at t + h (pose, Jacobian, force of t + h)
                 v[:T - h] = depth(rows[h:], ch[:T - h, h, N_ARM:], q[h:], model)
             d_pi[K][h] = v
+    # force swap: K and state fixed, one finger's force input raised by dF (only if the policy sees forces)
+    fs = {}
+    if kind == "full" and args.force_delta > 0:
+        for K in ks:
+            fs[K] = {}
+            for fname in args.force_fingers:
+                i = FINGERS.index(fname)
+                obs2 = dict(obs)
+                f2 = F.copy()
+                f2[:, i] += args.force_delta
+                obs2["fingertip_force"] = f2
+                ch2 = policy.chunks(state_arrays(obs2, K, kind), env, imgs)
+                hand2 = np.clip(ch2[..., N_ARM:], jr.command_lower, jr.upper)
+                fs[K][fname] = {}
+                for h in horizons:
+                    v = np.full(T, np.nan)
+                    if h < min(T, ch2.shape[1]):
+                        v[:T - h] = (depth(rows[h:], hand2[:T - h, h], q[h:], model)[:, i]
+                                     - d_pi[K][h][:T - h, i]) / args.force_delta
+                    fs[K][fname][h] = v                                            # [m/N]
     touch = np.nonzero((F > TOUCH_N).any(axis=1))[0]
-    return {"name": name, "model": model, "K": K_rec, "T": T, "dt": dt_sample,
+    return {"name": name, "model": model, "K": K_rec, "T": T, "dt": dt_sample, "d_rec": depth(rows, rec, q, model),
+            "force_swap": fs,
             "first": int(touch[0]) if touch.size else T, "forces": F, "law_err": law_err,
             "d_adm": d_adm, "d_pi": d_pi, "first_act": first, "ens_act": ens,
             "act_rec": np.concatenate([read(d["actions"])[:, :N_ARM], rec], axis=1), "q": q, "rows": rows}
@@ -345,6 +383,29 @@ def gain(ds: list[dict], pair, f: int, mask_fn, h: int, rng, boot: int):
             "gain": [float(g), float(lo), float(hi)]}
 
 
+def rule_b(ds: list[dict], pair, f: int, mask_fn, h: int):
+    """Data reference for a pair: D_data = median recorded command depth of the demos at K_b minus that of
+    the demos at K_a (finger f, same window, compared at t + h), and the gain of a policy that follows
+    rule (b) exactly, g_b = D_data * sum(D_adm) / sum(D_adm^2) over the same samples as g. None if the
+    demos lack one of the two K."""
+    ka, kb = pair
+    rec = {k: [d["d_rec"][h:, f][mask_fn(d, f, h)[:d["T"] - h]] for d in ds if d["K"] == k] for k in (ka, kb)}
+    if not rec[ka] or not rec[kb]:
+        return None
+    ra, rb = np.concatenate(rec[ka]), np.concatenate(rec[kb])
+    if len(ra) < 20 or len(rb) < 20:
+        return None
+    d_data = float(np.median(rb) - np.median(ra))
+    s1 = s2 = 0.0
+    for d in ds:
+        m = mask_fn(d, f, h)[:d["T"] - h]
+        adm = d["d_adm"][kb][h:, f] - d["d_adm"][ka][h:, f]
+        m &= np.isfinite(adm)
+        s1 += float(np.sum(adm[m]))
+        s2 += float(np.sum(adm[m] ** 2))
+    return {"d_data_mm": TO_MM * d_data, "g_rule_b": d_data * s1 / s2 if s2 > 0 else float("nan")}
+
+
 def main(argv=None, policy=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--policy", required=True, help="checkpoint folder (…/checkpoints/<step>/pretrained_model)")
@@ -360,8 +421,15 @@ def main(argv=None, policy=None) -> int:
     ap.add_argument("--horizon", nargs="+", type=int, default=[0], help="chunk elements to compare (0 = first action)")
     ap.add_argument("--temporal-ensemble", type=float, default=0.01, help="m of the ensembled actions (fit only)")
     ap.add_argument("--boot", type=int, default=2000)
+    ap.add_argument("--force-delta", type=float, default=0.5,
+                    help="[N] force swap: raise one finger's force input by this (0 = off); policies with forces only")
+    ap.add_argument("--force-fingers", default="index,middle", help="fingers for the force swap")
     args = ap.parse_args(argv)
 
+    args.force_fingers = [f for f in args.force_fingers.split(",") if f]
+    bad = [f for f in args.force_fingers if f not in FINGERS]
+    if bad:
+        ap.error(f"--force-fingers: unknown {bad} (choices: {', '.join(FINGERS)})")
     ks = sorted(set(args.k))
     if len(ks) < 2:
         ap.error("--k needs at least two K values")
@@ -477,7 +545,8 @@ def main(argv=None, policy=None) -> int:
             label = f"{which}" + (f", chunk element {h}" if h else "")
             print(f"\n=== {label} (finger force > {args.contact:g} N): D_pi against the law's D_adm, per pair "
                   f"(fingertip depth, [mm])")
-            print(f"{'pair':<12}{'finger':<8}{'samples':>8}{'med |D_adm|':>13}{'med |D_pi|':>12}{'gain g [95 %]':>26}")
+            print(f"{'pair':<12}{'finger':<8}{'samples':>8}{'med |D_adm|':>13}{'med |D_pi|':>12}{'gain g [95 %]':>26}"
+                  f"{'rule (b): D_data, g_b':>24}")
             for pair in pairs:
                 tag = f"{pair[0]:g}-{pair[1]:g}"
                 for i, f in enumerate(FINGERS):
@@ -486,8 +555,12 @@ def main(argv=None, policy=None) -> int:
                         print(f"{tag:<12}{f:<8}{'':>8}   (too few contact samples)")
                         continue
                     g, glo, ghi = r["gain"]
+                    rb = rule_b(per_demo, pair, i, fn, h)
+                    if rb is not None:
+                        r.update(rb)
+                    cell = f"{rb['d_data_mm']:+.2f} mm, {rb['g_rule_b']:+.2f}" if rb is not None else "(K missing)"
                     print(f"{tag:<12}{f:<8}{r['samples']:>8}{r['median_abs_adm_mm']:>13.2f}{r['median_abs_pi_mm']:>12.2f}"
-                          f"{f'{g:+.2f} [{glo:+.2f}, {ghi:+.2f}]':>26}")
+                          f"{f'{g:+.2f} [{glo:+.2f}, {ghi:+.2f}]':>26}{cell:>24}")
                     summary["gain"][f"h{h} {which.split(' (')[0]} {tag} {f}"] = r
                 if h == 0:
                     arm = np.concatenate([np.abs(d["first_act"][pair[1]][:, :N_ARM] - d["first_act"][pair[0]][:, :N_ARM]).max(1)
@@ -496,6 +569,38 @@ def main(argv=None, policy=None) -> int:
                         print(f"{tag:<12}{'arm':<8}{arm.size:>8}{'0':>13}{TO_MRAD * np.median(arm):>12.1f}"
                               f"{'(mrad, largest joint; should be 0)':>38}")
                         summary["gain"][f"h0 {which.split(' (')[0]} {tag} arm_mrad"] = TO_MRAD * float(np.median(arm))
+
+    # --- force swap -----------------------------------------------------------------------------------
+    if kind != "full":
+        print("\n=== force swap: skipped (the policy has no force in its state)")
+    elif args.force_delta > 0:
+        print(f"\n=== force swap (K and state fixed, one finger's force input +{args.force_delta:g} N): slope of its command "
+              f"depth [mm/N], median [25-75 %], in contact (> {args.contact:g} N)")
+        print(f"    references (steady state): rule (a) the law -1000/K; rule (b) 0; rule (c) the drives' spring "
+              f"+1000/K_drv = {1000 / K_DRV:+.1f}")
+        print(f"{'K':<6}{'finger':<8}{'chunk el.':>10}{'samples':>9}{'slope':>10}{'[25 %, 75 %]':>18}{'rule (a)':>10}")
+        summary["force_swap"] = {}
+        for h in horizons:
+            for fname in args.force_fingers:
+                i = FINGERS.index(fname)
+                meds = {}
+                for K in ks:
+                    v = np.concatenate([d["force_swap"][K][fname][h][contact_mask(d, i, 0)] for d in per_demo])
+                    v = v[np.isfinite(v)]
+                    if v.size < 20:
+                        print(f"{K:<6g}{fname:<8}{h:>10}{v.size:>9}   (too few contact samples)")
+                        continue
+                    med, p25, p75 = (TO_MM * float(x) for x in np.percentile(v, [50, 25, 75]))
+                    meds[K] = med
+                    print(f"{K:<6g}{fname:<8}{h:>10}{v.size:>9}{med:>+10.2f}{f'[{p25:+.2f}, {p75:+.2f}]':>18}{-1000 / K:>+10.2f}")
+                    summary["force_swap"][f"K{K:g} {fname} h{h}"] = {"samples": int(v.size), "median_mm_per_N": med,
+                                                                     "p25": p25, "p75": p75, "rule_a": -1000 / K}
+                if len(meds) >= 2:
+                    k0, k1 = min(meds), max(meds)
+                    ratio = meds[k0] / meds[k1] if meds[k1] != 0 else float("nan")
+                    print(f"{'':<6}{fname:<8}{h:>10}   slope ratio K{k0:g} / K{k1:g} = {ratio:.2f} "
+                          f"(rule (a): {k1 / k0:.2f}; rule (c): 1)")
+                    summary["force_swap"][f"ratio {fname} h{h}"] = ratio
 
     with open(out / "summary.json", "w") as fh:
         json.dump(summary, fh, indent=1, default=float)

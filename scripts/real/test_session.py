@@ -33,6 +33,8 @@ import io
 import logging
 import shutil
 import tempfile
+import socket
+import threading
 import time
 from pathlib import Path
 
@@ -45,6 +47,7 @@ from quest_teleop2.robot.rtde_io import ENABLE_SERVO
 from quest_teleop2.tactile.contact import FingerRegions
 from quest_teleop2.tactile.glove import TactileFrame
 from tunable_comp_real.admittance import AdmittanceParams
+from tunable_comp_real.force_stream import unpack
 from tunable_comp_real.episodes import (FORMAT, DeletableRecorder, StiffnessRecorders, SuccessDetector,
                                         SuccessParams, demo_path)
 from tunable_comp_real.hand_driver import MeasuredWujiHand2
@@ -395,6 +398,23 @@ def main() -> int:
     task = TaskCfg(name="real_lift", starts=["home"], goals=["lift"])
     u_ref = model.to_normalised(np.tile([0.4, 0.0, 0.4, 0.4], 5))
     out = io.StringIO()
+    # force display stream (force_stream.py, 2026-12-10): a listener as scripts/real/force_display.py
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.bind(("127.0.0.1", 0))
+    rx.settimeout(0.2)
+    rx_port = rx.getsockname()[1]
+    received: list = []
+    rx_stop = threading.Event()
+
+    def listen() -> None:
+        while not rx_stop.is_set():
+            try:
+                received.append(unpack(rx.recv(64)))
+            except socket.timeout:
+                pass
+
+    rx_thread = threading.Thread(target=listen, daemon=True)
+    rx_thread.start()
     with tempfile.TemporaryDirectory() as tmp:
         files = Path(tmp)
         rec = StiffnessRecorders({k: DeletableRecorder(
@@ -406,7 +426,7 @@ def main() -> int:
             task_cfg=task, gripper=gripper, recorder=rec, hand_retargeter=lambda joints: u_ref,
             hand_filter=filt, k_values=[150.0, 500.0], success=SuccessDetector(SuccessParams(0.5)),
             rng=np.random.default_rng(0), time_limit_s=8.0, park_s=0.02,
-            episode_attrs={"cube_spot": "test"}, clock=clock, tick_log=TickLog())
+            episode_attrs={"cube_spot": "test"}, clock=clock, tick_log=TickLog(), force_port=rx_port)
         sess.keyboard = FakeKeyboard(op)
         arm.script = operator(sess, op, arm, files, clock, u_ref)
         sess.prepare()
@@ -419,6 +439,10 @@ def main() -> int:
                 shutil.copy2(src, args.keep / src.name)
         with np.load(log_path) as z:
             log = {k: z[k] for k in z.files}
+    time.sleep(0.3)
+    rx_stop.set()
+    rx_thread.join()
+    rx.close()
     text = out.getvalue()
     status_lines = [s.split("\n")[0] for s in text.split("\r") if s.startswith("[")]
     check(len(status_lines) > 0 and not any("150" in s or "500" in s or "K =" in s for s in status_lines),
@@ -432,6 +456,12 @@ def main() -> int:
     seq = log["glove_seq"][np.isfinite(log["glove_seq"])]
     check(np.all(np.diff(seq) >= 0) and np.isfinite(log["glove"][-1]).all(),
           "tick log: raw glove frames with their sequence numbers")
+    by_t = {p[0]: p for p in received if p is not None}
+    matched = [i for i, t in enumerate(log["t"]) if t in by_t]
+    same = all(np.allclose(by_t[log["t"][i]][1], log["force"][i], atol=1e-5)
+               and by_t[log["t"][i]][2] == log["phase"][i] for i in matched)
+    check(len(received) == len(by_t) and len(matched) >= 0.95 * n and same,
+          f"force display stream: {len(matched)}/{n} ticks received, forces and phase as in the tick log")
     spec = importlib.util.spec_from_file_location("drift_report", Path(__file__).with_name("drift_report.py"))
     drift = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(drift)

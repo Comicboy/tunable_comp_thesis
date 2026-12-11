@@ -24,6 +24,12 @@ Episode (agreed 2026-11-26, notes_real_setup.md section 8):
   4. grasp and lift: once the cube is 15 cm up for 3 s the demo is saved by itself;
   5. put the cube down, let go, press h for the next episode.
 
+Large force display (2026-12-10, for the perturbation PILOT runs only): with --show-force every
+tick's fingertip forces also go to 127.0.0.1:--force-port (5599); in a second terminal, full-screen:
+    python scripts/real/force_display.py
+Off by default, so the training and validation recordings run exactly as before; each demo stores
+force_shown (True / False).
+
 Keys: h home / next episode, r discard + home, d delete the last saved demo, a re-anchor,
       g relearn the glove rest, q quit. Left-hand pinch freezes the arm while you reposition.
 Time limit and a lost right hand discard the episode and go home.
@@ -62,6 +68,7 @@ from quest_teleop2.teleop.hand_retarget import HandRetargeter, urdf_limits
 from tunable_comp_real.admittance import AdmittanceParams, DynamicAdmittance
 from tunable_comp_real.episodes import (FORMAT, DeletableRecorder, StiffnessRecorders, SuccessDetector,
                                         SuccessParams, demo_path, k_name)
+from tunable_comp_real.force_stream import DEFAULT_PORT as FORCE_PORT
 from tunable_comp_real.hand_driver import MeasuredWujiHand2
 from tunable_comp_real.hand_model import HandModel
 from tunable_comp_real.retarget_config import load_overrides, merged_config
@@ -184,6 +191,11 @@ def parse_args() -> argparse.Namespace:
                    help="also log every servo tick (operator input, robot output, motor currents, raw "
                         "glove frame) from start to quit, saved here at quit; for diagnostics such as "
                         "scripts/real/drift_report.py (about 25 MB per minute in memory)")
+    g.add_argument("--show-force", action="store_true",
+                   help="pilot runs: send every tick's fingertip forces to scripts/real/force_display.py "
+                        "(large display in another terminal); off for the training and validation recordings")
+    g.add_argument("--force-port", type=int, default=FORCE_PORT, metavar="PORT",
+                   help="the display's port (with --show-force)")
     common.add_hand_args(ap)
     common.add_common_args(ap, teleop=True, task=True, port=True)
     # Standard hand current 1.5 A (Balázs 2026-12-05, cleared with Gregorio): at 1.0 A thumb, index and
@@ -319,6 +331,7 @@ def main() -> int:
     arm = UR5eArm(robot_cfg)
     episode_attrs = {
         "object_id": args.object, "cube_spot": args.cube_spot, "split": args.split,
+        "force_shown": bool(args.show_force),
         "hand_cutoff_hz": float(args.hand_cutoff),
         "hand_current_a": float(args.hand_current) if args.hand_current is not None else float("nan"),
         "retarget_config": str(common.retarget_config(args)),
@@ -409,7 +422,8 @@ def main() -> int:
                                                   lift_m=args.lift, hold_s=args.hold)),
             rng=np.random.default_rng(args.seed), time_limit_s=args.time_limit, park_s=PARK_S,
             show_k=args.show_k, episode_attrs=episode_attrs, tick_log=tick_log,
-            rest_at_start=not args.no_start_rest, settle_s=args.settle)
+            rest_at_start=not args.no_start_rest, settle_s=args.settle,
+            force_port=args.force_port if args.show_force else 0)
         tool = getattr(arm, "_tool", None)    # the pendant's TCP offset, read by connect()
         if tool is not None:
             session.episode_attrs["tcp_offset_matrix"] = np.asarray(tool, dtype=float)

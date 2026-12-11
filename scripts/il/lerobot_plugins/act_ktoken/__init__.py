@@ -13,6 +13,11 @@ Importing the package registers the type. Training (lerobot env, from the repo r
         --policy.type=act_ktoken ...
 
 policy_server.py and kswap_test.py import it themselves, so act_ktoken checkpoints load like ACT ones.
+
+2026-12-10: optional Sobolev term in the loss (--policy.sobolev_weight=<lambda>, dataset converted with
+convert_real_to_lerobot.py --law-slope): the policy's derivative with respect to each fingertip force
+input is matched to the admittance law's slope (modeling_act_ktoken.py; notes_real_setup.md 10.12).
+Checks and the anchor lambda_0: scripts/il/sobolev_check.py. sobolev_weight = 0 (default) = as before.
 """
 
 from .configuration_act_ktoken import ACTKTokenConfig

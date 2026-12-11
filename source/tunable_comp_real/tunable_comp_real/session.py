@@ -39,6 +39,8 @@ Why these methods:
   * go_home is his `h`; ours wraps it.
   * key_hook (his extension point) handles the keys; `d` is added to KEYS.
   * _print_status is replaced by a line with our episode state; nothing on it reveals K.
+  * force_port (2026-12-10): every tick's fingertip forces go to a local display
+    (force_stream.py, scripts/real/force_display.py), for whoever applies the perturbations.
   * his WristRetargeter is replaced by WristPivotRetargeter (wrist_pivot.py): the operator's wrist
     drives the robot hand's wrist, not the TCP (as the sim's --ik_point wrist; 2026-11-26). Its
     offset starts at zero (exactly his behaviour); record_real.py sets it once the arm has read the
@@ -60,6 +62,7 @@ import numpy as np
 from quest_teleop2.teleop.session import TeleopSession
 
 from .episodes import StiffnessRecorders, SuccessDetector, draw_stiffness, k_name
+from .force_stream import ForceSender
 from .ticklog import TickLog
 from .wrist_pivot import WristPivotRetargeter
 
@@ -106,7 +109,7 @@ class RealTeleopSession(TeleopSession):
                  episode_attrs: dict[str, object] | None = None,
                  clock: Callable[[], float] = time.monotonic, tick_log: TickLog | None = None,
                  pinch_hold_s: float = 0.5, rest_at_start: bool = True, settle_s: float = 1.0,
-                 **kwargs) -> None:
+                 force_port: int = 0, **kwargs) -> None:
         """Arguments of TeleopSession, plus:
         k_values: the stiffnesses drawn from [N/m]; success: the success check;
         time_limit_s: an episode running longer is discarded; park_s: finger ramp to neutral;
@@ -115,7 +118,8 @@ class RealTeleopSession(TeleopSession):
         tick_log: if given, every tick is logged into it (diagnostics, ticklog.py);
         pinch_hold_s: how long the left pinch must be held before its release starts an episode;
         rest_at_start: after the release, relearn the glove rest at the operator's pose before
-        recording; settle_s: wait this long after the fingers' 0.8 s ease-in before learning it.
+        recording; settle_s: wait this long after the fingers' 0.8 s ease-in before learning it;
+        force_port: if > 0, every tick's forces and phase go to 127.0.0.1:force_port (force_stream.py).
         The recorder, if any, must be a StiffnessRecorders; the hand_filter is required."""
         super().__init__(*args, **kwargs)
         # His loop calls self.retargeter.anchor / target / clear; ours pivots about the hand's wrist.
@@ -147,6 +151,7 @@ class RealTeleopSession(TeleopSession):
         self._rest_started = False
         self._t_home = self._t_start = 0.0
         self._late0 = 0
+        self.force_tx = ForceSender(force_port) if force_port > 0 else None
 
     @property
     def recording(self) -> bool:
@@ -202,6 +207,8 @@ class RealTeleopSession(TeleopSession):
         super()._handle_events(snap, state)
         if self.tick_log is not None:
             self._log_tick(snap, state)
+        if self.force_tx is not None:
+            self.force_tx.send(self.clock(), self.hand_filter.force, PHASE_CODE[self.phase])
         if self.phase == WAITING:
             self._wait_for_gate(snap)
         elif self.phase == SETTLING:

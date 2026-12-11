@@ -26,6 +26,9 @@ robot build the state the same way; decided 2026-12-06):
                                          decoded to RGB; default none (Balázs: the wrist camera is
                                          recorded, whether the policy uses it is open)
     action                         (26)  [arm joint targets (6) | hand command q_cmd (20, rad)]
+    observation.law_slope          (20)  with --law-slope only: the admittance law's steady slope
+                                         d q_cmd / d F per finger [rad/N] (law_slope.py), the target of
+                                         the Sobolev term in the act_ktoken plugin; not a policy input
 
 Differences from the simulation's converter: no cube position (localised policy, one marked
 spot); 5 scalar fingertip forces instead of 15 vector components; 25 fps (the real recording
@@ -36,6 +39,15 @@ action back in radians with the command range stored in each demo (no URDF neede
 command depth can only come from K (with the force, the policy can read the command off the drive
 relation without K). The forces are still recorded and checked; only the state leaves them out.
 The chosen kind is written to conversion.json, where rollout_real.py --dataset checks it.
+
+--law-slope (2026-12-10, notes_real_setup.md 10.12): adds observation.law_slope, the expert's
+derivative of each finger's command with respect to that finger's force at every sample,
+-J_f^+(q) n_f / K at the measured pose (the controller's damped pseudo-inverse and contact point),
+0 where the recorded command sits at its limit in the yield direction or e at the clamp. It needs
+the hand model (URDF; his package on PYTHONPATH, as kswap_real.py). The act_ktoken plugin removes
+the key from the policy's inputs and uses it only for the Sobolev term (sobolev_weight > 0); the
+dataset is otherwise identical to the one without it. Printed: the slopes' size per finger, and as
+fingertip motion along the pad normal (should be -1000/K mm/N wherever not blocked).
 
 Refused (each with its reason): K = inf demos, a demo whose per-sample K differs from its K attribute, files of different splits, demos that differ in
 force unit, calibration factors, fingertip map, noise floor, admittance law or e_max (their forces
@@ -66,6 +78,7 @@ MUST_MATCH = ("force_unit", "glove_calibration_factors", "glove_regions_sha1", "
               "admittance_law", "admittance_max_offset", "admittance_mass", "admittance_damping_ratio",
               "hand_q_lower", "hand_q_upper")
 OBS = ("joint_pos", "joint_vel", "hand_q", "fingertip_force", "stiffness")
+LAW_KEY = "observation.law_slope"
 
 
 def attr(a, key, default=None):
@@ -89,8 +102,8 @@ def decode(blob) -> np.ndarray:
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
-def read_demo(d, state_kind: str, env_kind: str, cameras: list[str]) -> dict:
-    """Everything one episode needs, from one demo group."""
+def read_demo(d, state_kind: str, env_kind: str, cameras: list[str], model=None) -> dict:
+    """Everything one episode needs, from one demo group; with a hand model also the law's slopes."""
     a = d.attrs
     obs = {k: np.asarray(d["obs"][k][()]) for k in OBS}
     extra = {"tcp_pose": np.asarray(d["extra"]["tcp_pose"][()])}
@@ -110,6 +123,15 @@ def read_demo(d, state_kind: str, env_kind: str, cameras: list[str]) -> dict:
         "source": str(attr(a, "success_source", "auto")),
     }
     T = len(out["action"])
+    if model is not None:
+        from tunable_comp_real.law_slope import episode_slopes, params_from_attrs
+        rng = JointRange.from_attrs(a)
+        out["law_slope"] = episode_slopes(model, obs["hand_q"].reshape(T, 20), out["action"][:, 6:],
+                                          np.asarray(d["extra"]["tip_offset"][()]).reshape(T, len(FINGERS), 3), K,
+                                          params_from_attrs(a), rng.command_lower, rng.upper)
+        out["hand_q"] = obs["hand_q"].reshape(T, 20)
+        out["contact_point"] = params_from_attrs(a).contact_point
+        out["force"] = obs["fingertip_force"].reshape(T, len(FINGERS))
     for c, ds in out["images"].items():
         if ds.shape[0] != T:
             raise ValueError(f"{ds.shape[0]} {c} images for {T} actions")
@@ -129,6 +151,9 @@ def main() -> int:
     ap.add_argument("--sources", default="auto,manual", help="success sources to keep: auto, manual or both")
     ap.add_argument("--allow-mixed", action="store_true", help="convert demos that differ in " + ", ".join(MUST_MATCH))
     ap.add_argument("--overwrite", action="store_true", help="delete --root first if it exists")
+    ap.add_argument("--law-slope", action="store_true",
+                    help="add observation.law_slope, the law's steady d q_cmd / d F [rad/N] (Sobolev term target)")
+    ap.add_argument("--urdf", type=Path, default=None, help="--law-slope: hand URDF if the demos' path does not exist here")
     args = ap.parse_args()
 
     cameras = [c for c in args.images.split(",") if c]
@@ -175,18 +200,29 @@ def main() -> int:
     if len(fps) > 1:
         raise SystemExit(f"files recorded at different rates {sorted(fps)} Hz")
     fps_ = int(round(fps.pop()))
+    model = None
+    if args.law_slope:
+        from tunable_comp_real.hand_model import HandModel
+        with h5py.File(plan[0][0], "r") as f:
+            stored = Path(str(attr(f["data"][plan[0][1]].attrs, "hand_urdf", "")))
+        urdf = stored if stored.is_file() else args.urdf
+        if urdf is None or not Path(urdf).is_file():
+            raise SystemExit(f"hand URDF not found ({stored}); pass --urdf")
+        model = HandModel(urdf)
 
     # --- the dataset ----------------------------------------------------------------------------------
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
     with h5py.File(plan[0][0], "r") as f:
-        probe = read_demo(f["data"][plan[0][1]], args.state, args.env_state, cameras)
+        probe = read_demo(f["data"][plan[0][1]], args.state, args.env_state, cameras)  # no slopes needed here
         shapes = {c: decode(probe["images"][c][0]).shape for c in cameras}
     features = {
         "observation.state": {"dtype": "float32", "shape": (state_dim(args.state),),
                               "names": state_names(hand_names, args.state)},
         "action": {"dtype": "float32", "shape": (26,), "names": action_names(hand_names)},
     }
+    if model is not None:
+        features[LAW_KEY] = {"dtype": "float32", "shape": (20,), "names": [f"{j}.law_slope" for j in hand_names]}
     if args.env_state != "none":
         features["observation.environment_state"] = {"dtype": "float32", "shape": (ENV_STATES[args.env_state],),
                                                      "names": env_state_names(args.env_state)}
@@ -206,13 +242,17 @@ def main() -> int:
     ds = LeRobotDataset.create(repo_id=args.repo_id, fps=fps_, features=features, root=root,
                                robot_type="ur5e_wuji_hand2", use_videos=False)
 
-    sources = []
+    sources, law_stats = [], []
     for path, name, K, src in plan:
         with h5py.File(path, "r") as f:
-            ep = read_demo(f["data"][name], args.state, args.env_state, cameras)
+            ep = read_demo(f["data"][name], args.state, args.env_state, cameras, model)
             T = len(ep["action"])
+            if model is not None:
+                law_stats.append((K, ep["law_slope"], ep["hand_q"], ep["force"], ep["contact_point"]))
             for t in range(T):
                 frame = {"observation.state": ep["state"][t], "action": ep["action"][t], "task": args.task}
+                if model is not None:
+                    frame[LAW_KEY] = ep["law_slope"][t]
                 if args.env_state != "none":
                     frame["observation.environment_state"] = ep["env"][t]
                 for c in cameras:
@@ -228,6 +268,9 @@ def main() -> int:
         "layout": "tunable_comp_real.policy_io", "state": args.state, "state_dim": state_dim(args.state),
         "env_state": args.env_state, "images": cameras,
         "files": [str(p) for p in args.files], "sources": sorted(keep),
+        "law_slope": ({"key": LAW_KEY, "kind": "steady", "unit": "rad/N", "formula": "-J_f^+(q) n_f / K",
+                       "urdf": str(model.urdf)}
+                      if model is not None else None),
         "matched_attrs": {k: np.asarray(v).tolist() for k, v in (first or {}).items()}}, indent=1, default=str))
 
     # --- load it back and compare ---------------------------------------------------------------------
@@ -239,11 +282,13 @@ def main() -> int:
     worst, worst_img, i = 0.0, 0.0, 0
     for s in sources:
         with h5py.File(s["file"], "r") as f:
-            ep = read_demo(f["data"][s["demo"]], args.state, args.env_state, cameras)
+            ep = read_demo(f["data"][s["demo"]], args.state, args.env_state, cameras, model)
             for t in (0, s["samples"] // 2, s["samples"] - 1):
                 item = check[i + t]
                 worst = max(worst, float(np.abs(item["observation.state"].numpy() - ep["state"][t]).max()),
                             float(np.abs(item["action"].numpy() - ep["action"][t]).max()))
+                if model is not None:
+                    worst = max(worst, float(np.abs(item[LAW_KEY].numpy() - ep["law_slope"][t]).max()))
                 if args.env_state != "none":
                     worst = max(worst, float(np.abs(item["observation.environment_state"].numpy() - ep["env"][t]).max()))
                 for c in cameras:
@@ -257,8 +302,43 @@ def main() -> int:
     st = check.meta.stats["observation.state"]
     print(f"[check] log10 K (last state number): mean {float(st['mean'][-1]):.3f}, std {float(st['std'][-1]):.3f}; "
           f"K per episode: {sorted({s['stiffness'] for s in sources})}")
+    if model is not None:
+        report_slopes(model, law_stats)
     print(f"\n[convert] {'DATASET OK' if ok else 'CHECK FAILED'}: {root.resolve()}")
     return 0 if ok else 1
+
+
+def report_slopes(model, law_stats: list) -> None:
+    """The size of the law's slopes per finger (largest |slope| of its joints, rad/N), in contact
+    (force > 0.3 N) and free, and as fingertip motion along the pad normal per K (mm/N): the check
+    that the stored targets are what the law says, and whether open-hand samples dominate."""
+    from tunable_comp_real.law_slope import fingertip_slopes
+    print("\n[law] observation.law_slope: largest |d q_cmd / d F| of each finger's joints [rad/N], median / 99 %")
+    print(f"      {'finger':8s} {'in contact':>16s} {'free':>16s}   blocked joints")
+    by_K: dict[float, list] = {}
+    for i, f in enumerate(FINGERS):
+        sl = model.finger_slice(f)
+        con, free, blk, tot = [], [], 0, 0
+        for K, s, q, F, cp in law_stats:
+            m = np.abs(s[:, sl]).max(axis=1)
+            con.append(m[F[:, i] > 0.3])
+            free.append(m[F[:, i] <= 0.3])
+            blk += int((s[:, sl] == 0).sum())
+            tot += s[:, sl].size
+        con, free = np.concatenate(con), np.concatenate(free)
+        fmt = lambda x: f"{np.median(x):6.2f} / {np.percentile(x, 99):5.2f}" if x.size else f"{'-':>16s}"
+        print(f"      {f:8s} {fmt(con):>16s} {fmt(free):>16s}   {100.0 * blk / tot:5.1f} %")
+    for K, s, q, F, cp in law_stats:
+        step = max(1, len(q) // 50)                 # 50 samples per episode are enough for the check
+        by_K.setdefault(K, []).append(fingertip_slopes(model, q[::step], s[::step], cp) * 1000.0)
+    print("[law] as fingertip motion along the pad normal [mm/N], median over unblocked samples (law: -1000/K):")
+    for K in sorted(by_K):
+        tip = np.concatenate(by_K[K])
+        cells = []
+        for i, f in enumerate(FINGERS):
+            v = tip[:, i][tip[:, i] != 0]
+            cells.append(f"{f} {np.median(v):6.2f}" if v.size else f"{f}   -")
+        print(f"      K = {K:5g}: {'  '.join(cells)}   (law {-1000.0 / K:.2f})")
 
 
 if __name__ == "__main__":

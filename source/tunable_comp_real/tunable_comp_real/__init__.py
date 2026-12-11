@@ -25,4 +25,6 @@ imports nothing from Isaac Lab, so it runs in the `teleop` env. Modules:
     wrist_pivot  WristPivotRetargeter: the operator's wrist drives the robot hand's wrist (not the
                  pendant TCP); pivot_offset() from the TCP offset and the measured mount distance
     ticklog      TickLog: every servo tick, operator input and robot output (record_real.py --log)
+    force_stream ForceSender: every tick's fingertip forces to a local UDP port, for the large display
+                 scripts/real/force_display.py (record_real.py --force-port)
 """

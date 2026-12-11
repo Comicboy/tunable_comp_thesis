@@ -9,16 +9,33 @@ ACTKToken subclasses LeRobot's ACT model (0.6.1) and changes only the transforme
 Each token is a linear projection of its inputs to dim_model plus a learned position embedding, as in ACT.
 The forward pass is ACT.forward copied with only that part changed (Apache-2.0, The HuggingFace Inc. team).
 The VAE encoder (training only) still gets the whole state, K included, as in ACT. ACTKTokenPolicy is
-ACTPolicy with this model; select_action, temporal ensembling, the loss and saving are inherited.
+ACTPolicy with this model; select_action, temporal ensembling and saving are inherited.
+
+The loss (ACTKTokenPolicy.forward, 2026-12-10) is ACTPolicy.forward's (L1 + KL) plus, with
+sobolev_weight > 0, the Sobolev term (notes_real_setup.md 10.12):
+
+    L = L1 + kl_weight KL + lambda * mean_{f, k, j in finger f} | d a_hat[k, j] / d F_hat_f - T[j, f] |
+    T[j, f] = (sigma_F_f / sigma_a_j) * (d q_cmd_j / d F_f)                (normalised units)
+
+d q_cmd / d F is the admittance law's steady slope per hand joint (dataset key observation.law_slope,
+rad/N); only each finger's own 4 joints enter (decided 2026-12-10); k runs over the chunk (padded
+elements masked as in the L1). The derivative is that of the deployed policy (latent 0, no VAE
+encoder, as on the robot; option B, decided 2026-12-10), as a one-sided finite difference in eval
+mode (sobolev_method "fd", the only one allowed for training: backpropagating through torch.func.jvp
+to the weights gave wrong gradients on the lab PC; "jvp" stays for diagnostics, its values are exact). sigma are the normaliser's standard deviations (+ its eps 1e-8), from
+the dataset statistics LeRobot passes to the policy's constructor. The log also gets the L1 of the
+arm and of the hand separately (l1_arm, l1_hand) and sobolev_loss.
 """
 
 import einops
+import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
 from lerobot.policies.act.modeling_act import ACT, ACTPolicy, ACTTemporalEnsembler
 from lerobot.policies.pretrained import PreTrainedPolicy
-from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE  # noqa: F401
 
 from .configuration_act_ktoken import ACTKTokenConfig
 
@@ -49,8 +66,11 @@ class ACTKToken(ACT):
         i = self.stiffness_index
         return torch.cat([state[:, :i], state[:, i + 1:]], dim=1), state[:, i:i + 1]
 
-    def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, tuple[Tensor, Tensor] | tuple[None, None]]:
-        """ACT.forward of LeRobot 0.6.1, copied unchanged except for the encoder's state tokens (marked below).
+    def forward(self, batch: dict[str, Tensor], deployed: bool = False
+                ) -> tuple[Tensor, tuple[Tensor, Tensor] | tuple[None, None]]:
+        """ACT.forward of LeRobot 0.6.1, copied unchanged except for the encoder's state tokens (marked below)
+        and `deployed` (2026-12-10, for the Sobolev term): True runs the model as at inference (no VAE
+        encoder, latent 0) also in training mode, where ACT would otherwise require the actions.
 
         A forward pass through the Action Chunking Transformer (with optional VAE encoder).
 
@@ -70,7 +90,7 @@ class ACTKToken(ACT):
             Tuple containing the latent PDF's parameters (mean, log(σ²)) both as (B, L) tensors where L is the
             latent dimension.
         """
-        if self.config.use_vae and self.training:
+        if self.config.use_vae and self.training and not deployed:
             assert ACTION in batch, (
                 "actions must be provided when using the variational objective in training mode."
             )
@@ -78,7 +98,7 @@ class ACTKToken(ACT):
         batch_size = batch[OBS_IMAGES][0].shape[0] if OBS_IMAGES in batch else batch[OBS_ENV_STATE].shape[0]
 
         # Prepare the latent for input to the transformer encoder.
-        if self.config.use_vae and ACTION in batch and self.training:
+        if self.config.use_vae and ACTION in batch and self.training and not deployed:
             # Prepare the input to the VAE encoder: [cls, *joint_space_configuration, *action_sequence].
             cls_embed = einops.repeat(
                 self.vae_encoder_cls_embed.weight, "1 d -> b 1 d", b=batch_size
@@ -127,7 +147,9 @@ class ACTKToken(ACT):
             # When not using the VAE encoder, we set the latent to be all zeros.
             mu = log_sigma_x2 = None
             # TODO(rcadene, alexander-soare): remove call to `.to` to speedup forward ; precompute and use buffer
-            latent_sample = torch.zeros([batch_size, self.config.latent_dim], dtype=torch.float32).to(
+            # dtype of the state instead of ACT's fixed float32 (2026-12-10: lets sobolev_check.py run a float64
+            # copy of the network; identical in float32 training and inference)
+            latent_sample = torch.zeros([batch_size, self.config.latent_dim], dtype=batch[OBS_STATE].dtype).to(
                 batch[OBS_STATE].device
             )
 
@@ -205,3 +227,142 @@ class ACTKTokenPolicy(ACTPolicy):
         if config.temporal_ensemble_coeff is not None:
             self.temporal_ensembler = ACTTemporalEnsembler(config.temporal_ensemble_coeff, config.chunk_size)
         self.reset()
+        # Sobolev term: the normaliser's standard deviations of the fingertip forces and of the actions,
+        # from the dataset statistics (passed by LeRobot's make_policy when training; absent when a
+        # checkpoint is loaded for inference, where the term is not used). Not saved with the weights.
+        self._sobolev_ready = False
+        stats = kwargs.get("dataset_stats")
+        if config.sobolev_weight > 0 and stats is not None:
+            self.set_sobolev_stats(stats)
+
+    def set_sobolev_stats(self, stats: dict, eps: float = 1e-8) -> None:
+        """sigma_F (5,) and sigma_a (action dim,) from LeRobot dataset statistics, as the normaliser uses them."""
+        std = lambda key: torch.as_tensor(np.asarray(stats[key]["std"], dtype=np.float32)).reshape(-1)
+        idx = torch.as_tensor(self.config.sobolev_force_indices)
+        device = next(self.parameters()).device
+        self.register_buffer("sobolev_sigma_force", (std("observation.state")[idx] + eps).to(device), persistent=False)
+        self.register_buffer("sobolev_sigma_action", (std("action") + eps).to(device), persistent=False)
+        self._sobolev_ready = True
+
+    def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
+        """ACTPolicy.forward of LeRobot 0.6.1 (L1 + KL, copied), plus the L1 of arm and hand separately
+        and, with sobolev_weight > 0, the Sobolev term."""
+        if self.config.image_features:
+            batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
+            batch[OBS_IMAGES] = [batch[key] for key in self.config.image_features]
+
+        actions_hat, (mu_hat, log_sigma_x2_hat) = self.model(batch)
+
+        abs_err = F.l1_loss(batch[ACTION], actions_hat, reduction="none")
+        valid_mask = ~batch["action_is_pad"].unsqueeze(-1)
+        num_valid = valid_mask.sum() * abs_err.shape[-1]
+        l1_loss = (abs_err * valid_mask).sum() / num_valid.clamp_min(1)
+
+        loss_dict = {"l1_loss": l1_loss.item()}
+        n_arm = self.config.sobolev_action_offset
+        if 0 < n_arm < abs_err.shape[-1]:
+            # the fit of the arm and of the hand separately (2026-12-10: where the Sobolev term costs fit)
+            for name, part in (("l1_arm", abs_err[..., :n_arm]), ("l1_hand", abs_err[..., n_arm:])):
+                n = valid_mask.sum() * part.shape[-1]
+                loss_dict[name] = ((part * valid_mask).sum() / n.clamp_min(1)).item()
+        if self.config.use_vae and log_sigma_x2_hat is not None:
+            # Calculate Dₖₗ(latent_pdf || standard_normal). Note: After computing the KL-divergence for
+            # each dimension independently, we sum over the latent dimension to get the total
+            # KL-divergence per batch element, then take the mean over the batch.
+            # (See App. B of https://huggingface.co/papers/1312.6114 for more details).
+            mean_kld = (
+                (-0.5 * (1 + log_sigma_x2_hat - mu_hat.pow(2) - (log_sigma_x2_hat).exp())).sum(-1).mean()
+            )
+            loss_dict["kld_loss"] = mean_kld.item()
+            loss = l1_loss + mean_kld * self.config.kl_weight
+        else:
+            loss = l1_loss
+
+        if self.config.sobolev_weight > 0:
+            sobolev = self.sobolev_loss(batch)
+            loss_dict["sobolev_loss"] = sobolev.item()
+            loss = loss + self.config.sobolev_weight * sobolev
+
+        return loss, loss_dict
+
+    # --- Sobolev term ---------------------------------------------------------------------------------
+    def deployed_actions(self, batch: dict[str, Tensor], state: Tensor) -> Tensor:
+        """The action chunk the robot would get for these inputs, with `state` as observation.state:
+        the model without the VAE encoder (no action in its batch -> latent 0, as at inference). (B, S, A)."""
+        b = {OBS_STATE: state}
+        if OBS_ENV_STATE in batch:
+            b[OBS_ENV_STATE] = batch[OBS_ENV_STATE]
+        if self.config.image_features:
+            b[OBS_IMAGES] = batch[OBS_IMAGES] if OBS_IMAGES in batch else [batch[k] for k in self.config.image_features]
+        return self.model(b, deployed=True)[0]
+
+    def _repeat_inputs(self, batch: dict[str, Tensor], n: int) -> dict[str, Tensor]:
+        """The deployed policy's other inputs (environment state, images) stacked n times along the batch."""
+        rep = lambda x: x.repeat(n, *([1] * (x.dim() - 1)))
+        b = {}
+        if OBS_ENV_STATE in batch:
+            b[OBS_ENV_STATE] = rep(batch[OBS_ENV_STATE])
+        if self.config.image_features:
+            imgs = batch[OBS_IMAGES] if OBS_IMAGES in batch else [batch[k] for k in self.config.image_features]
+            b[OBS_IMAGES] = [rep(x) for x in imgs]
+        return b
+
+    def force_derivatives(self, batch: dict[str, Tensor]) -> dict[int, Tensor]:
+        """d a_hat / d F_hat_f of the deployed policy for each finger f in sobolev_fingers: (B, S, A) each,
+        in normalised units (both the force input and the actions as the normaliser leaves them).
+
+        All fingers in one pass: the batch is stacked once per finger, and each copy's tangent is that
+        finger's force (2026-12-10: one forward-mode pass on a 4x batch instead of four on the batch,
+        which cost 13.7x a plain training step on the lab PC)."""
+        cfg = self.config
+        fingers = list(cfg.sobolev_fingers)
+        state = batch[OBS_STATE]
+        B, n = state.shape[0], len(fingers)
+        stacked = self._repeat_inputs(batch, n)
+        s_rep = state.repeat(n, 1)
+        direction = torch.zeros_like(s_rep)
+        for i, f in enumerate(fingers):
+            direction[i * B:(i + 1) * B, cfg.sobolev_force_indices[f]] = 1.0
+        if cfg.sobolev_method == "jvp":
+            d = torch.func.jvp(lambda s: self.deployed_actions(stacked, s), (s_rep,), (direction,))[1]
+        else:
+            was_training = self.model.training
+            self.model.eval()                     # no dropout: both passes see the same network
+            try:
+                base = self.deployed_actions(batch, state).repeat(n, 1, 1)
+                d = (self.deployed_actions(stacked, s_rep + cfg.sobolev_fd_step * direction) - base) / cfg.sobolev_fd_step
+            finally:
+                self.model.train(was_training)
+        return {f: d[i * B:(i + 1) * B] for i, f in enumerate(fingers)}
+
+    def sobolev_targets(self, batch: dict[str, Tensor]) -> dict[int, Tensor]:
+        """T[j, f] for each finger f in sobolev_fingers: (B, 4) in normalised units, the law's slope of
+        finger f's own 4 joints scaled by sigma_F_f / sigma_a_j."""
+        cfg = self.config
+        if cfg.sobolev_slope_key not in batch:
+            raise ValueError(f"sobolev_weight > 0 needs {cfg.sobolev_slope_key} in the dataset "
+                             "(convert_real_to_lerobot.py --law-slope).")
+        if not self._sobolev_ready:
+            raise RuntimeError("the Sobolev term needs the dataset statistics: build the policy through LeRobot's "
+                               "make_policy (training), or call set_sobolev_stats(dataset.meta.stats).")
+        slope = batch[cfg.sobolev_slope_key].to(batch[OBS_STATE].dtype)   # (B, 20) rad/N, device order
+        out = {}
+        for f in cfg.sobolev_fingers:
+            cols = slice(cfg.sobolev_action_offset + 4 * f, cfg.sobolev_action_offset + 4 * f + 4)
+            out[f] = slope[:, 4 * f:4 * f + 4] * self.sobolev_sigma_force[f] / self.sobolev_sigma_action[cols]
+        return out
+
+    def sobolev_loss(self, batch: dict[str, Tensor], derivatives: dict[int, Tensor] | None = None) -> Tensor:
+        """Mean |d a_hat / d F_hat_f - T| over the sobolev_fingers, the chunk (padding masked) and each
+        finger's own 4 joints."""
+        cfg = self.config
+        targets = self.sobolev_targets(batch)
+        derivatives = self.force_derivatives(batch) if derivatives is None else derivatives
+        valid = (~batch["action_is_pad"]).to(batch[OBS_STATE].dtype).unsqueeze(-1)   # (B, S, 1)
+        total, count = 0.0, 0.0
+        for f in cfg.sobolev_fingers:
+            cols = slice(cfg.sobolev_action_offset + 4 * f, cfg.sobolev_action_offset + 4 * f + 4)
+            err = (derivatives[f][:, :, cols] - targets[f][:, None, :]).abs()    # (B, S, 4)
+            total = total + (err * valid).sum()
+            count = count + valid.sum() * 4
+        return total / count.clamp_min(1.0)

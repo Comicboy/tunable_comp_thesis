@@ -433,14 +433,25 @@ class Rollout:
         self.results.append(result)
         return result
 
-    def run(self, schedule: list[float], settings: dict) -> list[dict]:
+    def run(self, schedule: list[float], settings: dict, redo_aborted: int = 0) -> list[dict]:
+        """The episodes of the schedule in order. With redo_aborted > 0 an aborted episode (r / SPACE, a
+        server error, a lost glove, too many late replies: causes outside the policy) is repeated at once with
+        the same K, up to that many times per slot, so that every K gets its full number of counted episodes
+        and the K sequence stays the same across networks (2026-12-11). Episode files are numbered by run order."""
+        n = 0
         try:
-            for i, K in enumerate(schedule):
-                self.home()
-                self.episode(i, K)
-                self._write(settings)
-                self._hold_until(lambda s, k: True if "h" in k else None, "take the object, then h ")
-            print(f"\n  all {len(schedule)} episodes done")
+            for slot, K in enumerate(schedule):
+                for attempt in range(redo_aborted + 1):
+                    self.home()
+                    res = self.episode(n, K)
+                    n += 1
+                    self._write(settings)
+                    self._hold_until(lambda s, k: True if "h" in k else None, "take the object, then h ")
+                    if res["outcome"] != "aborted":
+                        break
+                    if attempt < redo_aborted:
+                        print(f"  {YELLOW}aborted: slot {slot + 1}/{len(schedule)} again, same K{RESET}")
+            print(f"\n  all {len(schedule)} slots done ({n} episodes run)")
         except Stop:
             print("\n  quit")
         self._write(settings)
@@ -553,6 +564,9 @@ def parse_args(common) -> argparse.Namespace:
     g.add_argument("--tag", default=None, help="name of the run (default: the checkpoint's run folder)")
     g.add_argument("--out", type=Path, default=None, help="output folder (default logs/real/rollouts/<tag>_<time>)")
     g.add_argument("--time-limit", type=float, default=60.0, help="an episode running longer is a failure [s]")
+    g.add_argument("--redo-aborted", type=int, default=0, metavar="N",
+                   help="repeat an aborted episode (r / SPACE, server error, lost glove) with the same K, up to N "
+                        "times per slot, so every K gets its full count (0: move on, as before)")
     g.add_argument("--late-limit", type=float, default=1.0, help="stop after this long without policy replies [s]")
     g.add_argument("--settle", type=float, default=1.0, help="s between the ease-in and relearning the glove rest")
     g.add_argument("--contact-threshold", type=float, default=0.3, help="as record_real.py")
@@ -664,7 +678,7 @@ def main() -> int:
     out = args.out or Path("logs/real/rollouts") / f"{tag}_{dt.datetime.now():%Y-%m-%d_%H-%M-%S}"
     settings = {"server": args.server, "info": info, "schedule": schedule, "seed": args.seed,
                 "state": state_kind, "env_state": env_kind, "cameras": cameras, "dataset": str(args.dataset or ""),
-                "time_limit_s": args.time_limit, "success": {"contact_threshold": args.contact_threshold,
+                "time_limit_s": args.time_limit, "redo_aborted": args.redo_aborted, "success": {"contact_threshold": args.contact_threshold,
                 "grasp_fingers": args.grasp_fingers, "lift_m": args.lift, "hold_s": args.hold},
                 "force_unit": calibration.unit, "glove_calibration_factors": calibration.factors.tolist(),
                 "regions": str(args.regions), "noise_floor": str(floor or ""), "hand_current_a": args.hand_current}
@@ -715,7 +729,7 @@ def main() -> int:
                        ticks_per_record=robot_cfg.control.record_decimation, dt=dt_, out_dir=out,
                        late_limit_s=args.late_limit, state_kind=state_kind)
         keyboard.start()
-        roll.run(schedule, settings)
+        roll.run(schedule, settings, redo_aborted=args.redo_aborted)
         summarise(roll.results)
         return 0
     except SafetyAbort as exc:

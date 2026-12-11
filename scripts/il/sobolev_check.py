@@ -163,29 +163,67 @@ def main() -> int:
           f"-> {'PASS' if same == 0.0 and other > 0 else 'FAIL'}")
 
     # --- 2. gradient code (float64 copy, eval; then float32 in training mode) -----------------------------
-    p0 = p64.model.encoder_robot_state_input_proj.weight          # the state token: the force enters here
-    v = torch.randn_like(p0)
+    # The proof of the gradient code needs a smooth function: the network is piecewise linear (ReLU) and
+    # the loss an absolute value, and a finite difference that crosses a kink disagrees with the gradient by
+    # design (a few 1e-4 of |grad||v| seen on 2026-12-11, also for the plain-autograd "fd" method). So:
+    # (a) the code test: a copy of the float64 network with ReLU replaced by GELU (smooth), and a smooth
+    #     stand-in for the loss, sum(R * dA/dF) with a fixed random R; it runs through exactly the same code
+    #     (finite difference in the force, fixed latent, stacked batch, backward pass), so gradient and finite
+    #     difference must agree to ~1e-7 of |grad||v|;
+    # (b) for information, the real network and the real Sobolev loss (kinks: a few 1e-4 expected).
+    # Errors relative to |grad||v| (the largest possible directional derivative), median over 5 random
+    # directions of the state projection's weights (where the force enters).
+    smooth_net = copy.deepcopy(p64)
+    n_act = 0
+    for mod in smooth_net.modules():
+        if hasattr(mod, "activation") and callable(mod.activation):
+            mod.activation = torch.nn.functional.gelu
+            n_act += 1
     zfix = torch.randn(b64["observation.state"].shape[0], p64.config.latent_dim, dtype=torch.float64,
                        device=b64["observation.state"].device)
-    for method in ("fd_train", "fd"):
-        try:
-            p64.zero_grad()
-            loss = p64.sobolev_loss(b64, latent=zfix, method=method)
-            loss.backward()
-            g = float((p0.grad * v).sum()) if p0.grad is not None else float("nan")
+    gen = torch.Generator(device=b64["observation.state"].device).manual_seed(1)
+
+    def grad_vs_fd(net, fn):
+        w = net.model.encoder_robot_state_input_proj.weight
+        net.zero_grad()
+        fn().backward()
+        grad = w.grad.detach().clone()
+        errs = []
+        for _ in range(5):
+            v = torch.randn_like(w)
+            g = float((grad * v).sum())
             eps = 1e-6
             with torch.no_grad():
-                p0.add_(eps * v)
-                lp = float(p64.sobolev_loss(b64, latent=zfix, method=method))
-                p0.sub_(2 * eps * v)
-                lm = float(p64.sobolev_loss(b64, latent=zfix, method=method))
-                p0.add_(eps * v)
-            num = (lp - lm) / (2 * eps)
-            rel = abs(g - num) / (abs(num) + 1e-300)
-            print(f"[check 2] {method}: gradient along a random direction of the state projection {g:.6e}, "
-                  f"finite difference {num:.6e}, relative difference {rel:.1e} -> {'PASS' if rel < 1e-3 and g != 0 else 'FAIL'}")
-        except Exception as exc:      # noqa: BLE001
-            print(f"[check 2] {method}: backward FAILS: {type(exc).__name__}: {exc}")
+                w.add_(eps * v)
+                lp = float(fn())
+                w.sub_(2 * eps * v)
+                lm = float(fn())
+                w.add_(eps * v)
+            errs.append(abs(g - (lp - lm) / (2 * eps)) / (float(grad.norm()) * float(v.norm()) + 1e-300))
+        return float(np.median(errs))
+
+    for method in ("fd_train", "fd"):
+        R = {}
+
+        def stand_in(net=smooth_net, method=method, R=R):
+            d = net.force_derivatives(b64, latent=zfix, method=method)
+            for f in d:
+                if f not in R:
+                    R[f] = torch.randn(d[f].shape, generator=gen, dtype=d[f].dtype, device=d[f].device)
+            return sum((R[f] * d[f]).sum() for f in d)
+
+        try:
+            e = grad_vs_fd(smooth_net, stand_in)
+            print(f"[check 2] {method}, code test (smooth copy, {n_act} activations ReLU->GELU, smooth stand-in): "
+                  f"median error {e:.1e} of |grad||v| -> {'PASS' if e < 1e-6 else 'FAIL'}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[check 2] {method}, code test: backward FAILS: {type(exc).__name__}: {exc}")
+        try:
+            e = grad_vs_fd(p64, lambda: p64.sobolev_loss(b64, latent=zfix, method=method))
+            print(f"[check 2] {method}, real network and Sobolev loss: median error {e:.1e} of |grad||v| (kinks: info)")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[check 2] {method}, real network: backward FAILS: {type(exc).__name__}: {exc}")
+    del smooth_net
     del p64
     policy.train()
     policy.zero_grad()

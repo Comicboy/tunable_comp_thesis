@@ -15,7 +15,9 @@ TCP socket speaking policy_server.py's protocol (images as base64 JPEG, decoded 
      policy's command (K = inf passes it through); the arm never moved faster than the limiter
      allows; episode_0.npz written;
   3. episode 1 (K = 500): the server fails mid-episode -> aborted with the reason, arm held;
-  4. episode 2 (K = 150): f -> failure; then q -> results.json with three episodes;
+     with --redo-aborted 1 (2026-12-11) the slot is repeated at once with the same K: episode 2
+     (K = 500): f -> failure;
+  4. episode 3 (K = 150): f -> failure; then q -> results.json with four episodes;
   5. offline mode (--demos: files from test_session.py --keep) runs and compares.
 Prints PASS / FAIL per check; exit code 1 if any fails.
 """
@@ -298,7 +300,18 @@ def episodes(args, model) -> None:
             seen["holds_after_abort"] = arm.holds
             server.fail_at = None
             op.keys.append("h")
-            # episode 2: f after 1 s
+            # episode 2: the aborted slot again (same K), f after 1 s
+            yield from wait(lambda: r.phase == "waiting")
+            op.keys.append(" ")
+            yield from wait(lambda: r.phase == "running")
+            for _ in range(125):
+                yield
+            op.keys.append("f")
+            yield from wait(lambda: r.phase == "done")
+            for _ in range(5):
+                yield
+            op.keys.append("h")
+            # episode 3: f after 1 s
             yield from wait(lambda: r.phase == "waiting")
             op.keys.append(" ")
             yield from wait(lambda: r.phase == "running")
@@ -313,10 +326,12 @@ def episodes(args, model) -> None:
         arm.script = script()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            r.run([150.0, 500.0, 150.0], {"test": True})
+            r.run([150.0, 500.0, 150.0], {"test": True}, redo_aborted=1)
         res = r.results
-        check([x["outcome"] for x in res] == ["success", "aborted", "failure"],
-              f"outcomes {[x['outcome'] for x in res]} (success, aborted, failure)")
+        check([x["outcome"] for x in res] == ["success", "aborted", "failure", "failure"],
+              f"outcomes {[x['outcome'] for x in res]} (success, aborted, failure, failure)")
+        check([x["stiffness"] for x in res] == [150.0, 500.0, 500.0, 150.0] and [x["episode"] for x in res] == [0, 1, 2, 3],
+              "the aborted slot repeated at once with the same K (--redo-aborted), episodes numbered by run order")
         e0 = res[0]
         check(e0["success_source"] == "auto" and e0["max_lift_m"] >= 0.15 and 3.0 < e0["duration_s"] < 12.0,
               f"episode 0: automatic success, lift {100 * e0['max_lift_m']:.1f} cm after {e0['duration_s']:.1f} s")
@@ -343,10 +358,10 @@ def episodes(args, model) -> None:
         check(abs(n - e0["duration_s"] * 25) <= 3, f"25 Hz policy steps ({n} in {e0['duration_s']:.2f} s)")
         e1 = res[1]
         check("CUDA" in e1["reason"] and seen["holds_after_abort"] > 0, f"episode 1 aborted: {e1['reason']!r}, arm held")
-        check(res[2]["reason"] == "f", "episode 2: f -> failure")
+        check(res[2]["reason"] == "f" and res[3]["reason"] == "f", "episodes 2 and 3: f -> failure")
         saved = json.loads((out / "results.json").read_text())
-        check(len(saved["episodes"]) == 3 and saved["settings"]["test"], "results.json: settings and 3 episodes")
-        check(arm.homes == 3, f"homed before every episode ({arm.homes})")
+        check(len(saved["episodes"]) == 4 and saved["settings"]["test"], "results.json: settings and 4 episodes")
+        check(arm.homes == 4, f"homed before every episode ({arm.homes})")
         text = buf.getvalue()
         check("HOLD STILL" in text or "█" in text, "HOLD STILL / GO shown")
 

@@ -8,21 +8,23 @@ checkpoint and a dataset converted with --law-slope, and the anchor lambda_0 for
 
 lerobot env, GPU. What it does, on --batches random training batches (as lerobot-train draws them):
 
-1. Derivative code: the forward-mode derivative (sobolev_method "jvp") against a central finite
-   difference, on a float64 copy of the network in eval mode (deterministic, no rounding noise);
-   the float32 derivative against the float64 one; and that it runs in training mode (dropout).
+1. Derivative code: the exact forward-mode derivative against a central finite difference, on a
+   float64 copy in eval mode (deterministic); float32 against float64; training's finite difference
+   (step sobolev_fd_step) against the exact derivative; and that replaying the random state gives
+   identical dropout masks in training mode (the two passes of "fd_train" must differ only in the force).
 2. Gradient code: the Sobolev loss's gradient with respect to the weights of the state token's
-   projection (where the force enters, so the derivative depends on them) against a finite difference
-   along a random direction, on the float64 copy, for each method; and that the float32 loss
-   reaches the weights in training mode (gradient norm > 0).
-3. The anchor: L_data = the L1 loss as lerobot-train logs it (training mode: dropout, VAE latent),
-   L_sob = the Sobolev loss of this (lambda = 0) policy, lambda_0 = L_data / L_sob: at lambda_0 the
-   policy's wrong slope costs as much as its whole fit error (decided 2026-12-10). The scan then
-   uses lambda_0 x (0.1, 0.3, 1, 3, 10).
-4. What the policy does now: per finger its slope gain against the law (least-squares ratio of its
-   own-joint derivative to the target; 1 = the law, 0 = ignores the force) and the cross-talk, i.e.
-   how much the arm and the other fingers' commands move per newton on that finger (rad/N, median
-   of the largest joint), which the own-finger term leaves free (decided 2026-12-10).
+   projection (where the force enters) against a finite difference along a random direction, on the
+   float64 copy, for "fd_train" (training path, fixed latent) and "fd" (deployed path); and that in
+   float32 training mode, with the latent the L1 pass drew, the gradient reaches the weights.
+   (2026-12-11: training uses "fd_train"; notes_real_setup.md 10.15.)
+3. The fit of both paths ([fit]: L1 on training batches, training path vs deployed path; they must
+   stay close, 2026-12-11) and the anchor: L_data = the L1 as lerobot-train logs it, L_sob = the
+   Sobolev loss of this policy on the training path, lambda_0 = L_data / L_sob (meaningful for a
+   lambda = 0 policy; the scan uses lambda_0 x (0.1, 0.3, 1, 3, 10)).
+4. What the policy does: per finger its slope gain against the law (least-squares ratio of its
+   own-joint derivative to the target; 1 = the law, 0 = ignores the force) on the deployed path (what
+   the robot runs) and on the training path, and the deployed path's cross-talk (how much the arm and
+   the other fingers move per newton on that finger, rad/N, median of the largest joint).
 5. Cost: time of a training step's forward + backward with and without the term.
 
 The checkpoint's own normaliser is used (its statistics must equal the dataset's for state and action:
@@ -85,6 +87,8 @@ def main() -> int:
             raise SystemExit(f"{k}: the dataset's statistics differ from the checkpoint's normaliser "
                              "(not the same demos?)")
     policy.set_sobolev_stats(ds_meta.stats)
+    weight_trained = policy.config.sobolev_weight
+    policy.config.sobolev_weight = 0.0        # the checks call the term themselves; forward() only gives the L1
     sig_f = policy.sobolev_sigma_force.cpu().numpy()
     sig_a = policy.sobolev_sigma_action.cpu().numpy()
     fingers = list(policy.config.sobolev_fingers)
@@ -135,38 +139,46 @@ def main() -> int:
     worst32 = max(float((d32[f].double() - d64[f]).abs().max()) / (float(d64[f].abs().max()) + 1e-300) for f in fingers)
     print(f"[check 1] float32 derivative vs float64: worst {worst32:.1e} of the largest value "
           f"-> {'PASS' if worst32 < 1e-2 else 'CHECK'}")
-    policy.config.sobolev_method = "fd"                  # what training uses: one-sided, step sobolev_fd_step
-    with torch.no_grad():
-        dfd = policy.force_derivatives(batch)
+    zero = torch.zeros(batch["observation.state"].shape[0], policy.config.latent_dim,
+                       device=batch["observation.state"].device)
+    with torch.no_grad():                                # training's method, here in eval mode with latent 0
+        dfd = policy.force_derivatives(batch, latent=zero, method="fd_train")
     worst_fd = max(float((dfd[f].double() - d64[f]).abs().max()) / (float(d64[f].abs().max()) + 1e-300) for f in fingers)
     print(f"[check 1] training's finite difference (float32, step {policy.config.sobolev_fd_step:g}) vs the exact "
           f"derivative: worst {worst_fd:.1e} of the largest value -> {'PASS' if worst_fd < 5e-2 else 'CHECK'}")
-    policy.config.sobolev_method = "jvp"
-    policy.train()
-    try:
-        with torch.no_grad():
-            policy.force_derivatives(batch)
-        print("[check 1] forward-mode derivative in training mode (dropout): runs -> PASS")
-    except Exception as exc:          # noqa: BLE001
-        print(f"[check 1] forward-mode derivative in training mode FAILS: {type(exc).__name__}: {exc}\n"
-              "          -> train with --policy.sobolev_method=fd")
+    policy.train()                                       # dropout on: replaying the random state must repeat it
+    z = torch.randn_like(zero)
+    st = batch["observation.state"]
+    cuda = st.device.type == "cuda"
+    with torch.no_grad():
+        rng = (torch.get_rng_state(), torch.cuda.get_rng_state(st.device) if cuda else None)
+        a1 = policy.actions_with_latent(batch, st, z)
+        torch.set_rng_state(rng[0])
+        if cuda:
+            torch.cuda.set_rng_state(rng[1], st.device)
+        a2 = policy.actions_with_latent(batch, st, z)
+        a3 = policy.actions_with_latent(batch, st, z)    # no replay: other masks
+    same, other = float((a1 - a2).abs().max()), float((a1 - a3).abs().max())
+    print(f"[check 1] training mode, replayed random state: max difference {same:.1e} (without replay {other:.1e}) "
+          f"-> {'PASS' if same == 0.0 and other > 0 else 'FAIL'}")
 
     # --- 2. gradient code (float64 copy, eval; then float32 in training mode) -----------------------------
     p0 = p64.model.encoder_robot_state_input_proj.weight          # the state token: the force enters here
     v = torch.randn_like(p0)
-    for method in ("jvp", "fd"):
-        p64.config.sobolev_method = method
+    zfix = torch.randn(b64["observation.state"].shape[0], p64.config.latent_dim, dtype=torch.float64,
+                       device=b64["observation.state"].device)
+    for method in ("fd_train", "fd"):
         try:
             p64.zero_grad()
-            loss = p64.sobolev_loss(b64)
+            loss = p64.sobolev_loss(b64, latent=zfix, method=method)
             loss.backward()
             g = float((p0.grad * v).sum()) if p0.grad is not None else float("nan")
             eps = 1e-6
             with torch.no_grad():
                 p0.add_(eps * v)
-                lp = float(p64.sobolev_loss(b64))
+                lp = float(p64.sobolev_loss(b64, latent=zfix, method=method))
                 p0.sub_(2 * eps * v)
-                lm = float(p64.sobolev_loss(b64))
+                lm = float(p64.sobolev_loss(b64, latent=zfix, method=method))
                 p0.add_(eps * v)
             num = (lp - lm) / (2 * eps)
             rel = abs(g - num) / (abs(num) + 1e-300)
@@ -176,33 +188,48 @@ def main() -> int:
             print(f"[check 2] {method}: backward FAILS: {type(exc).__name__}: {exc}")
     del p64
     policy.train()
-    policy.config.sobolev_method = "fd"
     policy.zero_grad()
-    policy.sobolev_loss(batch).backward()
+    policy.model(batch)                                  # an L1 pass: draws the latent from the VAE encoder
+    policy.sobolev_loss(batch, latent=policy.model.last_latent, method="fd_train").backward()
     gn = float(torch.sqrt(sum((q.grad.double() ** 2).sum() for q in policy.parameters() if q.grad is not None)))
     print(f"[check 2] float32, training mode: the Sobolev loss's gradient reaches the weights, norm {gn:.3e} "
           f"-> {'PASS' if gn > 0 and np.isfinite(gn) else 'FAIL'}")
     policy.zero_grad()
 
     # --- 3. + 4. anchor, slope gains, cross-talk --------------------------------------------------------
-    l1s, sobs, num_d, den_d = [], [], {f: 0.0 for f in fingers}, {f: 0.0 for f in fingers}
+    l1s, sobs = [], []
+    num_d, den_d = {f: 0.0 for f in fingers}, {f: 0.0 for f in fingers}          # deployed path
+    num_t, den_t = {f: 0.0 for f in fingers}, {f: 0.0 for f in fingers}          # training path
+    l1_parts, dep_parts = [], []             # (all, arm, hand): training path / deployed path
     cross_arm, cross_oth = {f: [] for f in fingers}, {f: [] for f in fingers}
     for _ in range(args.batches):
         b = next_batch()
         policy.train()                                   # the L1 as lerobot-train logs it
         with torch.no_grad():
             _, ld = policy.forward(b)
+        z = policy.model.last_latent.clone()             # the latent this L1 pass drew
         l1s.append(ld["l1_loss"])
+        l1_parts.append((ld["l1_loss"], ld.get("l1_arm", np.nan), ld.get("l1_hand", np.nan)))
+        policy.eval()                                    # the deployed path: eval mode, latent 0 (as the robot)
         with torch.no_grad():
-            d = policy.force_derivatives(b)              # training mode, as the term will be trained
-            sobs.append(float(policy.sobolev_loss(b, d)))
+            err = (policy.deployed_actions(b, b["observation.state"]) - b["action"]).abs()
+        valid1 = (~b["action_is_pad"]).float().unsqueeze(-1)
+        part = lambda e: float((e * valid1).sum() / (valid1.sum() * e.shape[-1]))
+        dep_parts.append((part(err), part(err[..., :off]), part(err[..., off:])))
+        with torch.no_grad():
+            d = policy.force_derivatives(b, method="fd")             # deployed path (eval, latent 0)
+        policy.train()
+        with torch.no_grad():
+            dt_ = policy.force_derivatives(b, latent=z, method="fd_train")   # training path, as trained
+            sobs.append(float(policy.sobolev_loss(b, dt_)))
             T = policy.sobolev_targets(b)
         valid = (~b["action_is_pad"]).float().unsqueeze(-1)
         for f in fingers:
             cols = slice(off + 4 * f, off + 4 * f + 4)
-            own = d[f][:, :, cols]
-            num_d[f] += float((own * T[f][:, None, :] * valid).sum())
+            num_d[f] += float((d[f][:, :, cols] * T[f][:, None, :] * valid).sum())
             den_d[f] += float((T[f][:, None, :] ** 2 * valid).sum())
+            num_t[f] += float((dt_[f][:, :, cols] * T[f][:, None, :] * valid).sum())
+            den_t[f] += float((T[f][:, None, :] ** 2 * valid).sum())
             # physical units: d a_j / d F_f [rad/N] = d a_hat / d F_hat * sigma_a_j / sigma_F_f
             phys = (d[f][:, 0, :].cpu().numpy() * sig_a[None, :] / sig_f[f])          # first chunk element
             cross_arm[f].append(np.abs(phys[:, :off]).max(axis=1))
@@ -211,21 +238,26 @@ def main() -> int:
             others[cols] = False
             cross_oth[f].append(np.abs(phys[:, others]).max(axis=1))
     L_data, L_sob = float(np.mean(l1s)), float(np.mean(sobs))
+    tr, dp = np.nanmean(np.array(l1_parts), axis=0), np.nanmean(np.array(dep_parts), axis=0)
+    print(f"\n[fit] L1 on training batches, all / arm / hand: training path (dropout, VAE latent) "
+          f"{tr[0]:.4f} / {tr[1]:.4f} / {tr[2]:.4f}; deployed path (eval, latent 0, as on the robot) "
+          f"{dp[0]:.4f} / {dp[1]:.4f} / {dp[2]:.4f}")
     lam0 = L_data / L_sob
     print(f"\n[anchor] L_data (L1, training mode) {L_data:.4f}, L_sob (this policy) {L_sob:.4f} "
           f"-> lambda_0 = {lam0:.3g}")
     print(f"[anchor] scan: " + ", ".join(f"{lam0 * k:.3g}" for k in (0.1, 0.3, 1, 3, 10)))
-    print("\n[policy] slope gain per finger (own joints, whole chunk; 1 = the law, 0 = ignores the force) and cross-talk "
-          "at the first chunk element (rad/N, median of the largest joint):")
+    print("\n[policy] slope gain per finger (own joints, whole chunk; 1 = the law, 0 = ignores the force), deployed / "
+          "training path, and the deployed path's cross-talk at the first chunk element (rad/N, median of the largest joint):")
     for f in fingers:
         gain = num_d[f] / den_d[f] if den_d[f] > 0 else float("nan")
-        print(f"   {FINGERS[f]:7s} gain {gain:6.3f}   arm {np.median(np.concatenate(cross_arm[f])):.4f}   "
+        gain_t = num_t[f] / den_t[f] if den_t[f] > 0 else float("nan")
+        print(f"   {FINGERS[f]:7s} gain {gain:6.3f} / {gain_t:6.3f}   arm {np.median(np.concatenate(cross_arm[f])):.4f}   "
               f"other fingers {np.median(np.concatenate(cross_oth[f])):.4f}")
 
     # --- 5. cost --------------------------------------------------------------------------------------
     policy.train()
     times = {}
-    policy.config.sobolev_method = "fd"
+    policy.config.sobolev_method = "fd_train"
     for w in (0.0, 1.0):
         policy.config.sobolev_weight = w
         b = next_batch()
@@ -239,7 +271,7 @@ def main() -> int:
         torch.cuda.synchronize() if torch.cuda.is_available() else None
         times[w] = (time.perf_counter() - t0) / 5
     print(f"\n[cost] forward + backward per step: {times[0.0] * 1000:.1f} ms without, {times[1.0] * 1000:.1f} ms with the "
-          f"term, method fd ({times[1.0] / times[0.0]:.1f}x)")
+          f"term, method fd_train ({times[1.0] / times[0.0]:.1f}x)")
     return 0
 
 

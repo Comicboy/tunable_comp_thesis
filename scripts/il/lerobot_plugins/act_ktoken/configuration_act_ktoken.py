@@ -44,12 +44,12 @@ class ACTKTokenConfig(ACTConfig):
     sobolev_fingers: list[int] = field(default_factory=lambda: [0, 1, 2, 3])
     # First hand joint in the action (arm 6 first); finger f's joints are action[offset + 4f : offset + 4f + 4].
     sobolev_action_offset: int = 6
-    # "fd" (default): a one-sided finite difference of the deployed policy (latent 0) in eval mode (no
-    # dropout, exactly the network the robot runs); its gradient with respect to the weights is correct
-    # (sobolev_check.py check 2). "jvp": the exact forward-mode derivative (torch.func.jvp); its values are
-    # right (check 1) but backpropagating through it to the weights gives wrong gradients (check 2 on the
-    # lab PC, 2026-12-10: 1.7e-2 vs -0.77), so it is refused for training and kept for diagnostics only.
-    sobolev_method: str = "fd"
+    # "fd_train" (default, 2026-12-11): a one-sided finite difference on the training path, i.e. the path
+    # the L1 trains: training mode (dropout), the latent the L1 pass drew held fixed, identical dropout
+    # masks in both passes. The only one allowed for training. Diagnostics only: "fd" (the deployed path,
+    # eval mode, latent 0; training with it decoupled the deployed path from the L1, notes 10.15) and
+    # "jvp" (exact values, but wrong weight gradients through torch.func.jvp).
+    sobolev_method: str = "fd_train"
     # Step of the finite difference in normalised force units (method "fd" only).
     sobolev_fd_step: float = 1e-2
 
@@ -66,9 +66,10 @@ class ACTKTokenConfig(ACTConfig):
         if self.sobolev_weight < 0:
             raise ValueError(f"sobolev_weight must be >= 0, got {self.sobolev_weight}.")
         if self.sobolev_weight > 0:
-            if self.sobolev_method != "fd":
-                raise ValueError(f"sobolev_method {self.sobolev_method!r} cannot be trained with: only 'fd' gives "
-                                 "correct gradients (scripts/il/sobolev_check.py, check 2).")
+            if self.sobolev_method not in ("fd_train", "fd", "jvp"):
+                raise ValueError(f"sobolev_method must be 'fd_train', 'fd' or 'jvp', not {self.sobolev_method!r}.")
+            # training itself refuses anything but 'fd_train' (ACTKTokenPolicy.forward); checkpoints trained
+            # with 'fd' on 2026-12-10/11 still load for evaluation
             if len(self.sobolev_force_indices) != 5 or not all(0 <= i < n for i in self.sobolev_force_indices):
                 raise ValueError(f"sobolev_force_indices {self.sobolev_force_indices} must be 5 positions in "
                                  f"observation.state ({n} entries): the state needs the fingertip forces.")

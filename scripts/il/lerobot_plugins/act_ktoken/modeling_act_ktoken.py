@@ -34,6 +34,14 @@ exact, but backpropagating through torch.func.jvp to the weights gave wrong grad
 sigma are the normaliser's standard deviations (+ its eps 1e-8), from the dataset statistics LeRobot
 passes to the policy's constructor. The log also gets the L1 of the
 arm and of the hand separately (l1_arm, l1_hand) and sobolev_loss.
+
+K on the hand only (k_hand_only, 2026-12-12, notes_real_setup.md 10.17): the transformer runs on a
+batch of 2B, the inputs as given and a copy whose K token holds no K information (normalised log10 K
+= 0); both halves share the latent and the camera features (the backbone runs once). The action is
+[arm from the K-free half | hand from the half with K]: the arm's outputs cannot depend on K. Training
+(L1, Sobolev term) and inference (select_action, temporal ensembling) go through ACTKToken.forward,
+so all of them see the combined action. The VAE encoder (training only) still gets the real state;
+on the robot the latent is 0, so it cannot carry K into the arm.
 """
 
 import einops
@@ -81,7 +89,8 @@ class ACTKToken(ACT):
         and, for the Sobolev term (2026-12-11): `latent` given -> the VAE encoder is skipped and this latent is
         used (also in training mode, where ACT would otherwise require the actions); every call keeps the latent
         it used in `self.last_latent` (detached), so the Sobolev term's passes can reuse the latent the L1 pass
-        drew (notes_real_setup.md 10.15).
+        drew (notes_real_setup.md 10.15). With config.k_hand_only (2026-12-12) the action is [arm from a
+        K-free copy | hand from the inputs as given] (see transformer()).
 
         A forward pass through the Action Chunking Transformer (with optional VAE encoder).
 
@@ -169,20 +178,37 @@ class ACTKToken(ACT):
             )
 
         self.last_latent = latent_sample.detach()
+        if not self.config.k_hand_only:
+            return self.transformer(batch, latent_sample), (mu, log_sigma_x2)
+        # K on the hand only (2026-12-12): one pass on [as given; K-free], arm from the K-free half
+        both = self.transformer(batch, latent_sample, k_free_copy=True)
+        n_arm, b = self.config.k_free_action_dims, latent_sample.shape[0]
+        actions = torch.cat([both[b:, :, :n_arm], both[:b, :, n_arm:]], dim=-1)
+        return actions, (mu, log_sigma_x2)
+
+    def transformer(self, batch: dict[str, Tensor], latent_sample: Tensor, k_free_copy: bool = False) -> Tensor:
+        """The transformer encoder and decoder of ACT.forward (LeRobot 0.6.1, copied; the state tokens changed
+        as marked). (B, chunk, action dim). With k_free_copy (2026-12-12) the batch is doubled inside: rows
+        [0, B) as given, rows [B, 2B) the same inputs with the K token's input set to 0 (normalised log10 K =
+        the dataset mean, i.e. no K information); the latent and the camera features are shared, the backbone
+        runs once. Returns (2B, chunk, action dim) then."""
+        batch_size = latent_sample.shape[0]
         # Prepare transformer encoder inputs.
-        encoder_in_tokens = [self.encoder_latent_input_proj(latent_sample)]
+        latent_token = self.encoder_latent_input_proj(latent_sample)
         encoder_in_pos_embed = list(self.encoder_1d_feature_pos_embed.weight.unsqueeze(1))
         # State token (state without K, plus the cube position if merged) and the stiffness token.
         # <-- the only change to ACT.forward (down to the environment-state token)
         state_rest, stiffness = self.split_state(batch[OBS_STATE])
         if self.merge_env:
             state_rest = torch.cat([state_rest, batch[OBS_ENV_STATE]], dim=1)
-        encoder_in_tokens.append(self.encoder_robot_state_input_proj(state_rest))
-        encoder_in_tokens.append(self.encoder_stiffness_input_proj(stiffness))
+        state_token = self.encoder_robot_state_input_proj(state_rest)
+        k_token = self.encoder_stiffness_input_proj(stiffness)
+        env_token = None
         # Environment state token (only if kept separate).
         if self.config.env_state_feature and not self.merge_env:
-            encoder_in_tokens.append(self.encoder_env_state_input_proj(batch[OBS_ENV_STATE]))
+            env_token = self.encoder_env_state_input_proj(batch[OBS_ENV_STATE])
 
+        cam_tokens, cam_pos = [], []
         if self.config.image_features:
             # For a list of images, the H and W may vary but H*W is constant.
             # NOTE: If modifying this section, verify on MPS devices that
@@ -198,8 +224,21 @@ class ACTKToken(ACT):
 
                 # Extend immediately instead of accumulating and concatenating
                 # Convert to list to extend properly
-                encoder_in_tokens.extend(list(cam_features))
-                encoder_in_pos_embed.extend(list(cam_pos_embed))
+                cam_tokens.extend(list(cam_features))
+                cam_pos.extend(list(cam_pos_embed))
+
+        if k_free_copy:
+            # rows [B, 2B): K token from normalised log10 K = 0, everything else shared
+            k_free = self.encoder_stiffness_input_proj(torch.zeros_like(stiffness))
+            pair = lambda x: torch.cat([x, x], dim=0)
+            latent_token, state_token = pair(latent_token), pair(state_token)
+            k_token = torch.cat([k_token, k_free], dim=0)
+            env_token = None if env_token is None else pair(env_token)
+            cam_tokens = [pair(t) for t in cam_tokens]
+            batch_size = 2 * batch_size
+        encoder_in_tokens = [latent_token, state_token, k_token] + ([env_token] if env_token is not None else [])
+        encoder_in_tokens.extend(cam_tokens)
+        encoder_in_pos_embed.extend(cam_pos)
 
         # Stack all tokens along the sequence dimension.
         encoder_in_tokens = torch.stack(encoder_in_tokens, axis=0)
@@ -223,9 +262,7 @@ class ACTKToken(ACT):
         # Move back to (B, S, C).
         decoder_out = decoder_out.transpose(0, 1)
 
-        actions = self.action_head(decoder_out)
-
-        return actions, (mu, log_sigma_x2)
+        return self.action_head(decoder_out)
 
 
 class ACTKTokenPolicy(ACTPolicy):

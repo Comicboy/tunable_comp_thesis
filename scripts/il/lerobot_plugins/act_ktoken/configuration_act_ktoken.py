@@ -8,6 +8,15 @@ force input to the admittance law's slope, stored per sample by convert_real_to_
 from the policy's input features here, so the network never sees it and the normaliser ignores it
 (saved checkpoints do not list it, and load and run without it). sobolev_weight = 0 (default) is
 the plugin exactly as before.
+
+2026-12-12: k_hand_only (notes_real_setup.md 10.17, follow-up item 4). With k_hand_only = True the
+first k_free_action_dims action entries (the arm) are taken from a second pass in which the K token
+carries no K information (normalised log10 K fixed at 0, the dataset mean, K = 176 N/m for the 2-K
+sets): the arm cannot depend on K, by construction. The remaining entries (the hand) come from the
+pass with the real K. Reason: the admittance law acts on the fingertips only, and the vanilla
+policies used K to move the arm (3-5 mm lower at K = 100 near the grasp at the same state), which
+the demos do not show (K served as an episode identifier for memorisation). k_hand_only = False
+(default) is the plugin exactly as before, so every existing checkpoint loads and runs unchanged.
 """
 
 from dataclasses import dataclass, field
@@ -53,6 +62,15 @@ class ACTKTokenConfig(ACTConfig):
     # Step of the finite difference in normalised force units (method "fd" only).
     sobolev_fd_step: float = 1e-2
 
+    # --- K on the hand only (2026-12-12) ---------------------------------------------------------------
+    # True: the arm's actions come from a pass whose K token holds no K information (normalised log10 K
+    # = 0 in every sample), the hand's from the pass with the real K; both passes run as one batch of 2B.
+    # False (default): one pass, K reaches every output (the plugin as before).
+    k_hand_only: bool = False
+    # How many leading action entries form the arm (taken from the K-free pass); the real layout
+    # (policy_io) is [arm 6 | hand 20].
+    k_free_action_dims: int = 6
+
     def validate_features(self) -> None:
         # the law's slope is a training target, never a policy input
         if self.input_features and self.sobolev_slope_key in self.input_features:
@@ -63,6 +81,14 @@ class ACTKTokenConfig(ACTConfig):
         n = self.robot_state_feature.shape[0]
         if not -n <= self.stiffness_index < n:
             raise ValueError(f"stiffness_index {self.stiffness_index} is outside observation.state ({n} entries).")
+        if self.k_hand_only:
+            a = self.action_feature.shape[0] if self.action_feature else 0
+            if not 0 < self.k_free_action_dims < a:
+                raise ValueError(f"k_free_action_dims {self.k_free_action_dims} must leave both an arm part and a "
+                                 f"hand part of the action ({a} entries).")
+            if self.sobolev_weight > 0 and self.sobolev_action_offset < self.k_free_action_dims:
+                raise ValueError(f"sobolev_action_offset {self.sobolev_action_offset} points into the K-free arm "
+                                 f"part (first {self.k_free_action_dims} entries): the Sobolev term acts on the hand.")
         if self.sobolev_weight < 0:
             raise ValueError(f"sobolev_weight must be >= 0, got {self.sobolev_weight}.")
         if self.sobolev_weight > 0:

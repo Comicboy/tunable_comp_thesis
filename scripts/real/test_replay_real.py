@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Offline checks of scripts/real/replay_real.py (no robot, no hand, no glove).
+
+    python scripts/real/test_replay_real.py --urdf <right.urdf>
+
+Uses test_rollout_real.py's fakes (joint-space arm whose TCP height follows shoulder_lift, the
+session test's glove that presses thumb + index while the hand is commanded closed, his real
+JointLimiter, our TactileFingertipAdmittance with K = inf). A synthetic "demo" of 6 s: the hand
+closes over 2 s, then shoulder_lift rises 0.2 rad (TCP +20 cm) over 2 s, then holds.
+
+  1. at GO the hand command is the demo's own first hand command (not the median start pose);
+  2. the i-th policy step gets the i-th recorded action: hand commands sent = recorded, in order;
+  3. the arm ends at the last recorded target; after the recording the last action is held;
+  4. the closed hand + lift ends the episode by the recorder's rule (automatic success);
+  5. results.json: the demo's name, its recorded values and the replayed hold forces.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+from quest_teleop2.config import SafetyCfg
+from quest_teleop2.robot.safety import JointLimiter
+from quest_teleop2.tactile.contact import FingerRegions
+from tunable_comp_real.admittance import AdmittanceParams
+from tunable_comp_real.episodes import SuccessDetector, SuccessParams
+from tunable_comp_real.hand_model import HandModel
+from tunable_comp_real.tactile_admittance import TactileFingertipAdmittance
+
+HERE = Path(__file__).resolve().parent
+results: list[tuple[bool, str]] = []
+
+
+def check(ok: bool, text: str) -> None:
+    results.append((bool(ok), text))
+
+
+def load(name: str):
+    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+rep = load("replay_real")
+tr = load("test_rollout_real")          # its fakes (and, through it, test_session's)
+
+
+def synthetic_demo(model: HandModel) -> dict:
+    T = 150                                                     # 6 s at 25 Hz
+    t = np.arange(T) / 25.0
+    lo, hi = model.command_lower, model.upper
+    u_open, u_closed = np.full(20, 0.08), np.full(20, 0.9)
+    s = np.clip(t / 2.0, 0, 1)[:, None]
+    u = u_open + (u_closed - u_open) * s                       # closes over 2 s
+    arm = np.tile(tr.HOME_Q, (T, 1))
+    arm[:, 1] += 0.2 * np.clip((t - 2.0) / 2.0, 0, 1)            # lifts 20 cm from 2 to 4 s
+    hand_rad = lo + u * (hi - lo)
+    return {"name": "synthetic:0", "K": 100.0, "action": np.c_[arm, hand_rad], "start_u": u[0].copy(),
+            "duration_s": T / 25.0, "u": u,
+            "recorded": {"grasp_z_mm": 300.0, "grasp_t_s": 1.0, "hold_force_mean": [0.1, 0.8, 0.2, 0.0, 0.0]}}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--urdf", type=Path, required=True)
+    ap.add_argument("--regions", type=Path, default=Path("config/real/glove_tip_regions.yaml"))
+    args = ap.parse_args()
+    model = HandModel(args.urdf)
+    demo = synthetic_demo(model)
+
+    op, clock = tr.ts.Operator(), tr.ts.Clock()
+    tips = FingerRegions.load(args.regions)
+    gripper = tr.ts.FakeStreamHand((model.lower, model.upper))
+    filt = TactileFingertipAdmittance(tr.ts.FakeGlove(tips, op), gripper, model, tips, AdmittanceParams(),
+                                      regions_path=args.regions, ticks_per_record=5)
+    filt.set_stiffness(np.inf)
+    arm = tr.FakeArm(clock, op, gripper)
+    policy = rep.ReplayPolicy()
+    sent_hand: list[np.ndarray] = []
+    orig_command = gripper.command
+
+    def spy(u):
+        sent_hand.append(np.asarray(u, float).copy())
+        return orig_command(u)
+    gripper.command = spy
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "replay"
+        r = rep.ReplayRollout(arm=arm, gripper=gripper, hand_filter=filt, limiter=JointLimiter(SafetyCfg(), tr.DT),
+                              policy=policy, keyboard=tr.FakeKeyboard(op), rig=None, cameras=[], env_kind="none",
+                              success=SuccessDetector(SuccessParams()), time_limit_s=60.0, settle_s=0.2,
+                              ticks_per_record=5, dt=tr.DT, out_dir=out, late_limit_s=1.0,
+                              start_u=np.full(20, 0.1), park_s=0.01, clock=clock, extra_s=3.0)
+        seen = {}
+
+        def script():
+            def wait(cond, limit=20000):
+                for _ in range(limit):
+                    if cond():
+                        return
+                    yield
+                raise TimeoutError("script waited too long")
+            yield from wait(lambda: r.phase == "waiting")
+            op.keys.append(" ")
+            yield from wait(lambda: r.phase == "running")
+            seen["u_at_go"] = r.u_hand.copy()
+            seen["n_sent_at_go"] = len(sent_hand)
+            yield from wait(lambda: r.phase == "done")
+            seen["q_end"] = arm.q.copy()
+            for _ in range(5):
+                yield
+            op.keys.append("h")
+            for _ in range(5):
+                yield
+        arm.script = script()
+        with contextlib.redirect_stdout(io.StringIO()):
+            r.replay([demo], {"replay": [demo["name"]]})
+
+        u_go = seen.get("u_at_go")
+        check(u_go is not None and np.allclose(u_go, demo["start_u"], atol=1e-9),
+              "1. at GO the hand command is the demo's own first command")
+        ep = np.load(out / "episode_0.npz")
+        A = ep["sample_action"]
+        n = len(A)
+        T = len(demo["action"])
+        k = min(n, T)
+        check(n > 10 and np.allclose(A[:k], demo["action"][:k], atol=1e-6)
+              and (n <= T or np.allclose(A[T:], demo["action"][-1], atol=1e-6)),
+              f"2. policy step i got recorded action i ({n} steps, recording {T}; later steps the last one)")
+        u_sent = ep["hand_u_sent"]
+        def changes(seq):
+            out = [seq[0]]
+            for u in seq[1:]:
+                if not np.allclose(u, out[-1], atol=1e-9):
+                    out.append(u)
+            return np.asarray(out)
+        sent_seq, rec_seq = changes(u_sent), changes(demo["u"])      # recorded u[0] = the start pose
+        m = min(len(sent_seq), len(rec_seq))
+        check(m > 10 and len(sent_seq) == len(rec_seq) and np.allclose(sent_seq[:m], rec_seq[:m], atol=1e-6),
+              f"2. hand commands sent = the recorded ones, in order ({len(sent_seq)} distinct commands, "
+              f"recorded {len(rec_seq)})")
+        q_end = seen.get("q_end")
+        last = demo["action"][min(n, len(demo["action"])) - 1, :6]
+        check(q_end is not None and np.allclose(q_end, last, atol=1e-6), "3. the arm ends at the recorded target")
+        res = json.loads((out / "results.json").read_text())
+        e = res["episodes"][0]
+        check(e["outcome"] == "success" and e["success_source"] == "auto",
+              f"4. closed hand + lift: {e['outcome']} ({e['success_source'] or e['reason']})")
+        check(e.get("demo") == "synthetic:0" and "recorded" in e and len(e.get("hold_force_mean", [])) == 5,
+              "5. results.json holds the demo, its recorded values and the replayed hold forces")
+        # 3b. past the recording the last action is held: a policy over-asked returns the last row
+        p = rep.ReplayPolicy()
+        p.load(demo["action"][:3])
+        p.submit({"cmd": "reset"}), p.take()
+        got = []
+        for _ in range(5):
+            p.submit({"cmd": "act"})
+            got.append(p.take()["action"])
+        check(np.allclose(got[2:], demo["action"][2]), "3. after the recording the last action is held")
+
+    for ok, text in results:
+        print(f"  [{'PASS' if ok else 'FAIL'}] {text}")
+    bad = sum(not ok for ok, _ in results)
+    print("\nall checks passed" if not bad else f"\n{bad} CHECK(S) FAILED")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

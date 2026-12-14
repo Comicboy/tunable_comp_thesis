@@ -9,8 +9,8 @@ JointLimiter, our real TactileFingertipAdmittance with K = inf, and a fake polic
 TCP socket speaking policy_server.py's protocol (images as base64 JPEG, decoded and checked).
 
   1. AsyncPolicy: one request at a time, the reply taken once, a server error comes back as a reply;
-  2. episode 0 (K = 150): home, SPACE, the policy's first hand command eased in, glove rest
-     relearned, the policy lifts -> automatic success; the server saw the 38-number state with
+  2. episode 0 (K = 150): home, SPACE, the hand eased to the demos' start pose (2026-12-11; no
+     policy call before GO), glove rest relearned, the policy lifts -> automatic success; the server saw the 38-number state with
      log10 K last, the TCP position, the wrist image at its size; the hand got exactly the
      policy's command (K = inf passes it through); the arm never moved faster than the limiter
      allows; episode_0.npz written;
@@ -53,6 +53,7 @@ HERE = Path(__file__).resolve().parent
 DT = 0.008
 HOME_Q = np.array([0.0, -1.6, 2.1, -0.5, 1.57, 0.0])
 IMG = (48, 64, 3)
+START_U = np.full(20, 0.1)      # the demos' start pose given to the episodes (0..1)
 results: list[tuple[bool, str]] = []
 
 
@@ -253,6 +254,29 @@ def async_policy(model) -> None:
     p.close()
 
 
+def start_pose() -> None:
+    print("0. start pose from demo files")
+    import h5py
+    with tempfile.TemporaryDirectory() as tmp:
+        files = {"lift_K100.hdf5": (0.1, 0.2), "lift_K300.hdf5": (0.6,)}
+        for name, firsts in files.items():
+            with h5py.File(Path(tmp) / name, "w") as f:
+                for j, u0 in enumerate(firsts):
+                    a = np.zeros((10, 26))
+                    a[0, 6:] = u0              # first sample: the start pose
+                    a[1:, 6:] = 0.9            # later samples: closed (must not count)
+                    f.create_dataset(f"data/demo_{j}/actions", data=a)
+        u, n, _ = roll.demo_start_pose(sorted(Path(tmp).glob("lift_K*.hdf5")))
+    check(n == 3 and u.shape == (20,) and np.allclose(u, 0.2),
+          f"start pose = per joint the median first hand command over all files ({n} demos -> {u[0]:.2f})")
+    try:
+        roll.demo_start_pose([])
+        refused = False
+    except ValueError:
+        refused = True
+    check(refused, "no demo files -> refused")
+
+
 def episodes(args, model) -> None:
     print("2-4. episodes on fake hardware")
     op, clock = ts.Operator(), ts.Clock()
@@ -271,7 +295,8 @@ def episodes(args, model) -> None:
         r = roll.Rollout(arm=arm, gripper=gripper, hand_filter=filt, limiter=limiter, policy=SyncPolicy(client),
                          keyboard=FakeKeyboard(op), rig=FakeRig(), cameras=list(info["images"]), env_kind="tcp",
                          success=SuccessDetector(SuccessParams()), time_limit_s=20.0, settle_s=0.2,
-                         ticks_per_record=5, dt=DT, out_dir=out, late_limit_s=1.0, park_s=0.01, clock=clock)
+                         ticks_per_record=5, dt=DT, out_dir=out, late_limit_s=1.0, start_u=START_U,
+                         park_s=0.01, clock=clock)
         seen = {}
 
         def script():
@@ -286,7 +311,8 @@ def episodes(args, model) -> None:
             seen["rest_ready_at_home"] = filt.ready
             op.keys.append(" ")
             yield from wait(lambda: r.phase == "running")
-            seen["probe_calls"] = len(server.requests)
+            seen["calls_before_go"] = len(server.requests)
+            seen["u_at_go"] = r.u_hand.copy()
             yield from wait(lambda: r.phase == "done")
             seen["sent_last"] = gripper._value.copy()
             for _ in range(5):
@@ -348,8 +374,10 @@ def episodes(args, model) -> None:
                                 for seg in arm.segments + [arm.sent] if len(seg) > 1])
         check(steps.max() <= SafetyCfg().max_joint_speed * DT + 1e-9,
               f"arm never faster than the limiter allows ({steps.max() / DT:.2f} rad/s max)")
-        check(seen.get("rest_ready_at_home") and seen.get("probe_calls", 0) == 1,
-              "glove rest learned at home; one probe call before the episode")
+        check(seen.get("rest_ready_at_home") and seen.get("calls_before_go", -1) == 0,
+              "glove rest learned at home; no policy call before GO")
+        check(np.allclose(seen.get("u_at_go", np.nan), START_U),
+              "at GO the hand command is the demos' start pose (eased in from the parking pose)")
         z = np.load(out / "episode_0.npz")
         n = int(e0["samples"])
         check(z["sample_state"].shape == (n, STATE_DIM) and z["sample_action"].shape == (n, 26)
@@ -406,6 +434,7 @@ def main() -> int:
     args = ap.parse_args()
     logging.basicConfig(level=logging.ERROR)
     model = HandModel(args.urdf)
+    start_pose()
     async_policy(model)
     episodes(args, model)
     offline_mode(args, model)

@@ -43,9 +43,15 @@ object out of the hand.
 Episode (mirrors the recording, notes_real_setup.md section 8):
   1. home: fingers park, arm to home_q, glove rest learned (touch nothing);
   2. place the object on its marked spot, SPACE;
-  3. the policy's first hand command is eased in over 0.8 s (the hand starts at neutral; during
-     recording it started at the operator's open pose), the glove rest is relearned at that pose
-     after --settle s (as rest_at_start in the recording: HOLD STILL);
+  3. the hand is eased over 0.8 s from the parking pose to the demos' start pose (the median hand
+     command of the first recorded sample over the --start-demos files: the operator's open hand,
+     where every demo started after the settling), the glove rest is relearned there after
+     --settle s (as rest_at_start in the recording: HOLD STILL); the policy's first request is
+     the first record tick after GO, from the state every demo started in.
+     (Until 2026-12-11 the hand was eased to the policy's answer at the parking pose instead; that
+     pose, 0.20 rad on every flexion joint, never occurs at home in the demos (fingers 2-5 started
+     at 0.04-0.05 rad), the policy answered with about half the grip, the hand closed during HOLD
+     STILL and the arm lifted an empty hand: 0/40. scripts/real/start_pose_check.py.)
   4. the policy runs from the first record tick; success = the recorder's rule (index in contact,
      0.3 N, TCP 15 cm above the episode's lowest point for 3 s), or s; failure on f or the time
      limit;
@@ -86,6 +92,27 @@ RED, YELLOW, GREEN, BOLD, RESET = "\033[31m", "\033[33m", "\033[32m", "\033[1m",
 ENGAGE_EASE_S = 0.8        # as his TeleopSession.ENGAGE_EASE_S
 PARK_S = 1.0               # as record_real.PARK_S
 JPEG_QUALITY = 90          # his EpisodeRecorder's default, used for every recorded frame
+
+
+# ------------------------------------------------------------------------------------------------ #
+# the start pose
+# ------------------------------------------------------------------------------------------------ #
+
+def demo_start_pose(files: list[Path]) -> tuple[np.ndarray, int, np.ndarray]:
+    """The hand pose every demo started from: per joint the median of the hand command (0..1, as
+    sent to the drives) at the first recorded sample, over all demos in `files`. Returns (u (20,),
+    the number of demos, the interquartile range per joint)."""
+    first = []
+    for path in files:
+        with h5py.File(path, "r") as f:
+            for name in (k for k in f["data"] if k.startswith("demo_")):
+                a = np.asarray(f["data"][name]["actions"][0], float)
+                first.append(a[-20:])
+    if not first:
+        raise ValueError(f"no demos in {[str(p) for p in files]}")
+    U = np.stack(first)
+    q25, q75 = np.percentile(U, [25, 75], axis=0)
+    return np.clip(np.median(U, axis=0), 0.0, 1.0), len(U), q75 - q25
 
 
 # ------------------------------------------------------------------------------------------------ #
@@ -205,7 +232,8 @@ class Rollout:
     def __init__(self, *, arm, gripper, hand_filter, limiter, policy: AsyncPolicy, keyboard, rig,
                  cameras: list[str], env_kind: str, success: SuccessDetector, time_limit_s: float,
                  settle_s: float, ticks_per_record: int, dt: float, out_dir: Path, late_limit_s: float,
-                 park_s: float = PARK_S, clock=time.monotonic, state_kind: str = "full") -> None:
+                 start_u: np.ndarray, park_s: float = PARK_S, clock=time.monotonic,
+                 state_kind: str = "full") -> None:
         self.arm, self.gripper, self.filt, self.limiter = arm, gripper, hand_filter, limiter
         self.policy, self.keyboard, self.rig, self.cameras = policy, keyboard, rig, cameras
         self.env_kind, self.success, self.time_limit_s, self.settle_s = env_kind, success, time_limit_s, settle_s
@@ -214,8 +242,12 @@ class Rollout:
         self.late_limit = max(1, int(round(late_limit_s / (ticks_per_record * dt))))
         self.model = hand_filter.model
         self.u_hand = np.asarray(gripper.neutral_pose, float).copy()   # hand command, 0..1
+        #: the demos' start pose (0..1): the hand is eased there before every episode
+        self.start_u = np.clip(np.asarray(start_u, float).reshape(-1), 0.0, 1.0).copy()
+        if self.start_u.shape != self.u_hand.shape:
+            raise ValueError(f"start pose: {self.start_u.size} joints, the hand has {self.u_hand.size}")
         self.results: list[dict] = []
-        #: home, waiting, probe, ease, settle, running, done (status and tests)
+        #: home, waiting, ease, settle, running, done (status and tests)
         self.phase = "home"
 
     # -- ticks ----------------------------------------------------------------------------------- #
@@ -262,19 +294,6 @@ class Rollout:
         print(" done")
         self._hold_until(lambda s, k: True if self.filt.ready else None, "glove: touch nothing ")
 
-    def _probe(self, K: float, state) -> np.ndarray:
-        """The policy's first action at the home state (its hand part is eased in before the
-        episode); the server's queue is reset afterwards."""
-        self.policy.submit(self._request(K, state), self._frames())
-        rep = self._hold_until(lambda s, k: self.policy.take(), "asking the policy... ")
-        if "error" in rep:
-            raise RuntimeError(rep["error"])
-        try:
-            _, _, u = split_action(rep["action"], self.model)
-        except ValueError as exc:
-            raise RuntimeError(f"the policy's first action: {exc}") from exc
-        return u
-
     def _request(self, K: float, state) -> dict:
         req = {"cmd": "act", "state": state_now(state.actual_q, state.actual_qd, self.filt.q,
                                                 self.filt.force, K, self.state_kind).tolist()}
@@ -293,10 +312,10 @@ class Rollout:
         print(f"\n{BOLD}episode {index}: K = {k_name(K)} N/m{RESET}. Place the object on its spot, "
               "hands away, then SPACE (q quits).")
         self.phase = "waiting"
-        state = self._hold_until(lambda s, k: s if " " in k else None, "waiting for SPACE ")
-        # ease the hand to the policy's first command, then relearn the glove rest there
-        self.phase = "probe"
-        u1, u0 = self._probe(K, state), self.u_hand.copy()
+        self._hold_until(lambda s, k: True if " " in k else None, "waiting for SPACE ")
+        # ease the hand to the demos' start pose (as the recording eased it to the operator's open
+        # hand), then relearn the glove rest there
+        u1, u0 = self.start_u, self.u_hand.copy()
         self.phase = "ease"
         n_ease = max(1, int(round(ENGAGE_EASE_S / self.dt)))
         for i in range(n_ease):
@@ -569,6 +588,9 @@ def parse_args(common) -> argparse.Namespace:
                         "times per slot, so every K gets its full count (0: move on, as before)")
     g.add_argument("--late-limit", type=float, default=1.0, help="stop after this long without policy replies [s]")
     g.add_argument("--settle", type=float, default=1.0, help="s between the ease-in and relearning the glove rest")
+    g.add_argument("--start-demos", type=Path, nargs="+", default=None, metavar="HDF5",
+                   help="demo files whose first recorded hand command (median) is the start pose "
+                        "(default: logs/real/demos/lift_K*.hdf5, the training set)")
     g.add_argument("--contact-threshold", type=float, default=0.3, help="as record_real.py")
     g.add_argument("--grasp-fingers", default="index", help="as record_real.py")
     g.add_argument("--lift", type=float, default=0.15)
@@ -667,6 +689,16 @@ def main() -> int:
     else:
         print(f"{YELLOW}No --dataset: the glove processing is not checked against the training data{RESET}")
 
+    start_files = args.start_demos or sorted(Path("logs/real/demos").glob("lift_K*.hdf5"))
+    try:
+        start_u, n_start, start_iqr = demo_start_pose(start_files)
+    except (OSError, KeyError, ValueError) as exc:
+        print(f"{RED}start pose from {[str(p) for p in start_files] or 'logs/real/demos/lift_K*.hdf5 (none found)'}: "
+              f"{exc}{RESET}")
+        return 1
+    print(f"Start pose: median first hand command of {n_start} demos ({', '.join(p.name for p in start_files)}); "
+          f"largest interquartile range {start_iqr.max():.3f} (0..1)")
+
     robot_cfg, _, _ = common.load_configs(args)
     dt_ = robot_cfg.control.dt
     rng = np.random.default_rng(args.seed)
@@ -681,7 +713,9 @@ def main() -> int:
                 "time_limit_s": args.time_limit, "redo_aborted": args.redo_aborted, "success": {"contact_threshold": args.contact_threshold,
                 "grasp_fingers": args.grasp_fingers, "lift_m": args.lift, "hold_s": args.hold},
                 "force_unit": calibration.unit, "glove_calibration_factors": calibration.factors.tolist(),
-                "regions": str(args.regions), "noise_floor": str(floor or ""), "hand_current_a": args.hand_current}
+                "regions": str(args.regions), "noise_floor": str(floor or ""), "hand_current_a": args.hand_current,
+                "start_pose_u": start_u.tolist(), "start_pose_demos": [str(p) for p in start_files],
+                "start_pose_n": n_start}
     print(f"\n{BOLD}Rollout{RESET}: {len(schedule)} episodes, K order {' '.join(k_name(k) for k in schedule)}\n"
           f"  output {out}\n  keys: SPACE start, s success, f failure, r / SPACE stop, h next, q quit")
     if not args.yes and not common.confirm("The fingers will park and the arm will go home. Proceed?"):
@@ -727,7 +761,7 @@ def main() -> int:
                                                              lift_m=args.lift, hold_s=args.hold)),
                        time_limit_s=args.time_limit, settle_s=args.settle,
                        ticks_per_record=robot_cfg.control.record_decimation, dt=dt_, out_dir=out,
-                       late_limit_s=args.late_limit, state_kind=state_kind)
+                       late_limit_s=args.late_limit, start_u=start_u, state_kind=state_kind)
         keyboard.start()
         roll.run(schedule, settings, redo_aborted=args.redo_aborted)
         summarise(roll.results)

@@ -8,6 +8,7 @@ claude/notes_imitation_learning.md, "Training setup").
     python scripts/il/policy_server.py --policy logs/il_train/act_v1/checkpoints/last/pretrained_model
     python scripts/il/policy_server.py --policy ... --n_action_steps 20        # re-plan every 20 steps
     python scripts/il/policy_server.py --policy ... --temporal_ensemble 0.01   # ACT paper's ensembling
+    python scripts/il/policy_server.py --policy ... --temporal_ensemble 0.01 --temporal_ensemble_hand=-0.1
 
 The policy is run exactly as LeRobot runs it (as in lerobot-eval / lerobot-rollout): weights and
 config with the policy class's from_pretrained, the pre-processor (adds the batch dimension, moves to
@@ -18,6 +19,16 @@ returns the first n_action_steps of them one per call, and predicts again when t
 With temporal ensembling it predicts a chunk at every call and returns a weighted average of all
 chunks' predictions for this step (weights exp(-coeff * i), i = 0 for the oldest prediction).
 n_action_steps and the ensembling only change inference, so they can be chosen here without retraining.
+
+Separate ensembling for arm and hand (2026-12-14, notes_real_setup.md 10.17): with --temporal_ensemble_hand
+the first --arm_dims action dimensions (the arm's joint targets) are ensembled with --temporal_ensemble and
+the rest (the hand) with --temporal_ensemble_hand, from the same predicted chunks: the policy's ensembler is
+replaced by two of LeRobot's own ACTTemporalEnsembler, one per part. Why: the arm's start from rest is
+time-driven (the old chunks' later steps move the plan on; at -0.1 the arm stalled in 13/20 episodes), the
+hand's reaction to the force is feedback-driven (old chunks carry old forces, the delay drives the K = 100
+swing). The ensembler treats every action dimension separately, so with equal coefficients the split gives
+exactly LeRobot's result; checked at start-up against LeRobot's class (equal, and each part equal to a full
+ensembler with its own coefficient).
 
 Protocol: one JSON object per line, request -> reply.
     {"cmd": "info"}                                       -> policy type, sizes, image keys, inference settings
@@ -61,9 +72,15 @@ parser.add_argument("--n_action_steps", type=int, default=None,
                     help="actions executed per predicted chunk (default: the checkpoint's, ACT: 100)")
 parser.add_argument("--temporal_ensemble", type=float, default=None,
                     help="ACT temporal ensembling coefficient (e.g. 0.01); predicts every step (n_action_steps = 1)")
+parser.add_argument("--temporal_ensemble_hand", type=float, default=None,
+                    help="separate ensembling coefficient for the hand (the dimensions after --arm_dims); "
+                         "needs --temporal_ensemble, which then applies to the arm")
+parser.add_argument("--arm_dims", type=int, default=6, help="leading action dimensions that belong to the arm")
 parser.add_argument("--task", default="Lift the cube 15 cm above the table and hold it there",
                     help="task string (as in the dataset; ACT does not use it)")
 args = parser.parse_args()
+if args.temporal_ensemble_hand is not None and args.temporal_ensemble is None:
+    parser.error("--temporal_ensemble_hand needs --temporal_ensemble (the arm's coefficient)")
 
 STATE, ENV_STATE, ACTION = "observation.state", "observation.environment_state", "action"
 IMAGES = "observation.images."
@@ -76,6 +93,48 @@ def decode_jpeg(text: str):
     if img is None:
         raise ValueError("an image does not decode")
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+
+class SplitEnsembler:
+    """Two temporal ensemblers on the same chunks: dimensions [0, n_arm) with coeff_arm, the rest with
+    coeff_hand. `make` is LeRobot's ACTTemporalEnsembler class (make(coeff, chunk_size)); update/reset as it."""
+
+    def __init__(self, make, coeff_arm: float, coeff_hand: float, chunk_size: int, n_arm: int) -> None:
+        self.arm, self.hand, self.n_arm = make(coeff_arm, chunk_size), make(coeff_hand, chunk_size), n_arm
+
+    def reset(self) -> None:
+        self.arm.reset()
+        self.hand.reset()
+
+    def update(self, actions: torch.Tensor) -> torch.Tensor:
+        a = self.arm.update(actions[..., :self.n_arm].contiguous().clone())
+        h = self.hand.update(actions[..., self.n_arm:].contiguous().clone())
+        return torch.cat([a, h], dim=-1)
+
+
+def check_split(make, coeff_arm: float, coeff_hand: float, chunk_size: int, n_arm: int, action_dim: int) -> None:
+    """The split against LeRobot's own ensembler on random chunks: each part must equal a full ensembler with
+    that part's coefficient (so equal coefficients give exactly LeRobot's single ensembler)."""
+    g = torch.Generator().manual_seed(0)
+    split = SplitEnsembler(make, coeff_arm, coeff_hand, chunk_size, n_arm)
+    full_arm, full_hand = make(coeff_arm, chunk_size), make(coeff_hand, chunk_size)
+    for _ in range(2):                                     # twice: reset must clear the state
+        split.reset(); full_arm.reset(); full_hand.reset()
+        for _ in range(chunk_size + 10):
+            x = torch.randn(1, chunk_size, action_dim, generator=g)
+            s = split.update(x)
+            a, h = full_arm.update(x.clone()), full_hand.update(x.clone())
+            if not (torch.allclose(s[..., :n_arm], a[..., :n_arm], atol=1e-6, rtol=0)
+                    and torch.allclose(s[..., n_arm:], h[..., n_arm:], atol=1e-6, rtol=0)):
+                raise SystemExit("separate ensembling differs from LeRobot's ensembler: not starting")
+
+
+def mean_age(coeff: float, chunk_size: int) -> float:
+    """Mean age [steps] of the predictions averaged into an executed action, once chunk_size chunks overlap
+    (weights exp(-coeff i), i = 0 for the oldest prediction, which is chunk_size - 1 steps old)."""
+    i = np.arange(chunk_size)
+    w = np.exp(-coeff * i)
+    return float(np.sum(w * (chunk_size - 1 - i)) / np.sum(w))
 
 
 def load_policy():
@@ -93,6 +152,15 @@ def load_policy():
         cfg.n_action_steps = args.n_action_steps
     policy = get_policy_class(cfg.type).from_pretrained(path, config=cfg)
     policy.eval()
+    if args.temporal_ensemble_hand is not None:
+        make = type(policy.temporal_ensembler)                  # LeRobot's ACTTemporalEnsembler
+        n_act = int(cfg.output_features["action"].shape[0])
+        if not 0 < args.arm_dims < n_act:
+            raise SystemExit(f"--arm_dims must be in [1, {n_act - 1}]")
+        check_split(make, args.temporal_ensemble, args.temporal_ensemble_hand, cfg.chunk_size, args.arm_dims, n_act)
+        policy.temporal_ensembler = SplitEnsembler(make, args.temporal_ensemble, args.temporal_ensemble_hand,
+                                                   cfg.chunk_size, args.arm_dims)
+        policy.reset()
     pre, post = make_pre_post_processors(
         policy_cfg=cfg, pretrained_path=path,
         preprocessor_overrides={"device_processor": {"device": args.device}},
@@ -116,9 +184,18 @@ def main():
         "chunk_size": getattr(cfg, "chunk_size", None),
         "n_action_steps": getattr(cfg, "n_action_steps", None),
         "temporal_ensemble_coeff": getattr(cfg, "temporal_ensemble_coeff", None),
+        "temporal_ensemble_coeff_hand": args.temporal_ensemble_hand,
+        "arm_dims": args.arm_dims if args.temporal_ensemble_hand is not None else None,
         "device": args.device,
     }
     print(f"[server] {json.dumps(info)}")
+    if args.temporal_ensemble is not None:
+        ages = {"arm" if args.temporal_ensemble_hand is not None else "all": args.temporal_ensemble}
+        if args.temporal_ensemble_hand is not None:
+            ages["hand"] = args.temporal_ensemble_hand
+        print("[server] temporal ensembling, mean age of the averaged predictions: " + ", ".join(
+            f"{k} (coeff {c:g}) {mean_age(c, cfg.chunk_size):.1f} steps" for k, c in ages.items())
+            + ("; separate arm/hand ensembling checked against LeRobot's ensembler" if args.temporal_ensemble_hand is not None else ""))
     device = torch.device(args.device)
 
     def reset():

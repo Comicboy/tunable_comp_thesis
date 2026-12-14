@@ -17,6 +17,17 @@ pass with the real K. Reason: the admittance law acts on the fingertips only, an
 policies used K to move the arm (3-5 mm lower at K = 100 near the grasp at the same state), which
 the demos do not show (K served as an episode identifier for memorisation). k_hand_only = False
 (default) is the plugin exactly as before, so every existing checkpoint loads and runs unchanged.
+
+2026-12-13: hand_input_noise (notes_real_setup.md 10.17, the "copy" tests). In the demos the hand
+command is almost the measured hand plus a small lead (the glove commanded, the hand followed), so the
+measured hand joints predict the next command 4x better than the height; the state-only networks learned
+to steer their hand by its own position (copy test: they follow their own hand 0.8-1.0, the wrist
+network 0.48), which in closed loop lets the hand's dynamics, not the height, decide when it closes
+(free_loop_check.py: with a hand that reaches every command they close in mid-air). With
+hand_input_noise > 0 (rad), Gaussian noise of that standard deviation is added to the measured hand
+joints in observation.state during training only (each joint, each sample, each step independently),
+so the measured hand becomes a less reliable cue and the network has to lean on the rest of the state.
+Inference never adds noise. 0 (default) is the plugin exactly as before.
 """
 
 from dataclasses import dataclass, field
@@ -71,6 +82,15 @@ class ACTKTokenConfig(ACTConfig):
     # (policy_io) is [arm 6 | hand 20].
     k_free_action_dims: int = 6
 
+    # --- noise on the measured hand input (2026-12-13) ----------------------------------------------------
+    # Standard deviation [rad] of the Gaussian noise added to the measured hand joints in observation.state,
+    # training only (0 = off, the plugin as before). Converted to normalised units with the normaliser's
+    # standard deviation of each joint (needs MEAN_STD normalisation of the state).
+    hand_input_noise: float = 0.0
+    # Positions of the 20 measured hand joints in observation.state; the real layouts (policy_io "full" and
+    # "noforce": arm q 6, arm q_dot 6, hand q 20, ...) have them at 12-31.
+    hand_input_indices: list[int] = field(default_factory=lambda: list(range(12, 32)))
+
     def validate_features(self) -> None:
         # the law's slope is a training target, never a policy input
         if self.input_features and self.sobolev_slope_key in self.input_features:
@@ -89,6 +109,20 @@ class ACTKTokenConfig(ACTConfig):
             if self.sobolev_weight > 0 and self.sobolev_action_offset < self.k_free_action_dims:
                 raise ValueError(f"sobolev_action_offset {self.sobolev_action_offset} points into the K-free arm "
                                  f"part (first {self.k_free_action_dims} entries): the Sobolev term acts on the hand.")
+        if self.hand_input_noise < 0:
+            raise ValueError(f"hand_input_noise must be >= 0, got {self.hand_input_noise}.")
+        if self.hand_input_noise > 0:
+            if not self.hand_input_indices or not all(0 <= i < n for i in self.hand_input_indices):
+                raise ValueError(f"hand_input_indices {self.hand_input_indices} must be positions in observation.state "
+                                 f"({n} entries).")
+            if (self.stiffness_index % n) in self.hand_input_indices:
+                raise ValueError("hand_input_indices include the position of log10 K.")
+            if self.sobolev_weight > 0 and set(self.hand_input_indices) & set(self.sobolev_force_indices):
+                raise ValueError("hand_input_indices overlap the fingertip forces (sobolev_force_indices).")
+            from lerobot.configs.types import NormalizationMode
+            mode = self.normalization_mapping.get("STATE")
+            if mode != NormalizationMode.MEAN_STD:
+                raise ValueError(f"hand_input_noise needs MEAN_STD normalisation of the state (it is {mode}).")
         if self.sobolev_weight < 0:
             raise ValueError(f"sobolev_weight must be >= 0, got {self.sobolev_weight}.")
         if self.sobolev_weight > 0:

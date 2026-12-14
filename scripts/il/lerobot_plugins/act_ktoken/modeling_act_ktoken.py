@@ -42,6 +42,12 @@ batch of 2B, the inputs as given and a copy whose K token holds no K information
 (L1, Sobolev term) and inference (select_action, temporal ensembling) go through ACTKToken.forward,
 so all of them see the combined action. The VAE encoder (training only) still gets the real state;
 on the robot the latent is 0, so it cannot carry K into the arm.
+
+Noise on the measured hand input (hand_input_noise, 2026-12-13, notes_real_setup.md 10.17): in
+training, ACTKTokenPolicy.forward adds Gaussian noise of hand_input_noise rad (converted to normalised
+units per joint with the normaliser's standard deviation) to the measured hand joints of
+observation.state before anything else sees the batch -- the L1 pass, the VAE encoder and the Sobolev
+term all get the same noisy state. Eval mode and inference never add noise.
 """
 
 import einops
@@ -208,6 +214,7 @@ class ACTKToken(ACT):
         if self.config.env_state_feature and not self.merge_env:
             env_token = self.encoder_env_state_input_proj(batch[OBS_ENV_STATE])
 
+        # Camera observation features and positional embeddings.
         cam_tokens, cam_pos = [], []
         if self.config.image_features:
             # For a list of images, the H and W may vary but H*W is constant.
@@ -284,9 +291,12 @@ class ACTKTokenPolicy(ACTPolicy):
         # from the dataset statistics (passed by LeRobot's make_policy when training; absent when a
         # checkpoint is loaded for inference, where the term is not used). Not saved with the weights.
         self._sobolev_ready = False
+        self._noise_ready = False
         stats = kwargs.get("dataset_stats")
         if config.sobolev_weight > 0 and stats is not None:
             self.set_sobolev_stats(stats)
+        if config.hand_input_noise > 0 and stats is not None:
+            self.set_noise_stats(stats)
 
     def set_sobolev_stats(self, stats: dict, eps: float = 1e-8) -> None:
         """sigma_F (5,) and sigma_a (action dim,) from LeRobot dataset statistics, as the normaliser uses them."""
@@ -297,9 +307,40 @@ class ACTKTokenPolicy(ACTPolicy):
         self.register_buffer("sobolev_sigma_action", (std("action") + eps).to(device), persistent=False)
         self._sobolev_ready = True
 
+    def set_noise_stats(self, stats: dict, eps: float = 1e-8) -> None:
+        """The noise's standard deviation per measured hand joint in normalised units: hand_input_noise / sigma_j,
+        sigma_j the normaliser's standard deviation of that state entry (+ its eps)."""
+        std = torch.as_tensor(np.asarray(stats["observation.state"]["std"], dtype=np.float32)).reshape(-1)
+        idx = torch.as_tensor(self.config.hand_input_indices)
+        device = next(self.parameters()).device
+        self.register_buffer("hand_noise_index", idx.to(device), persistent=False)
+        self.register_buffer("hand_noise_std", (self.config.hand_input_noise / (std[idx] + eps)).to(device),
+                             persistent=False)
+        self._noise_ready = True
+
+    def add_hand_noise(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+        """A shallow copy of the batch whose measured hand joints carry the training noise."""
+        if not self._noise_ready:
+            raise RuntimeError("hand_input_noise > 0 but no dataset statistics: the policy must be built with "
+                               "dataset_stats (as lerobot-train's make_policy does) to convert the noise to "
+                               "normalised units.")
+        state = batch[OBS_STATE].clone()
+        idx = self.hand_noise_index
+        z = torch.randn(state.shape[0], len(idx), dtype=state.dtype, device=state.device)
+        state[:, idx] = state[:, idx] + z * self.hand_noise_std.to(state.dtype)
+        # the realised noise back in rad (z times hand_input_noise): logged, so the training log shows it is on
+        self.last_hand_noise_rad = float(z.std().item() * self.config.hand_input_noise)
+        out = dict(batch)
+        out[OBS_STATE] = state
+        return out
+
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
         """ACTPolicy.forward of LeRobot 0.6.1 (L1 + KL, copied), plus the L1 of arm and hand separately
-        and, with sobolev_weight > 0, the Sobolev term."""
+        and, with sobolev_weight > 0, the Sobolev term; with hand_input_noise > 0 and in training, the
+        measured hand joints get the noise first."""
+        noisy = self.training and self.config.hand_input_noise > 0
+        if noisy:
+            batch = self.add_hand_noise(batch)
         if self.config.image_features:
             batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
             batch[OBS_IMAGES] = [batch[key] for key in self.config.image_features]
@@ -312,6 +353,8 @@ class ACTKTokenPolicy(ACTPolicy):
         l1_loss = (abs_err * valid_mask).sum() / num_valid.clamp_min(1)
 
         loss_dict = {"l1_loss": l1_loss.item()}
+        if noisy:
+            loss_dict["hand_noise_rad"] = self.last_hand_noise_rad
         n_arm = self.config.sobolev_action_offset
         if 0 < n_arm < abs_err.shape[-1]:
             # the fit of the arm and of the hand separately (2026-12-10: where the Sobolev term costs fit)

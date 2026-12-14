@@ -100,6 +100,15 @@ def main() -> int:
                                          generator=torch.Generator().manual_seed(args.seed), drop_last=True)
     it = iter(loader)
 
+    def with_images(b):
+        """The camera list the model itself reads (ACTPolicy.forward builds it; needed where the model is
+        called directly; 2026-12-14, the first image policy checked)."""
+        if not policy.config.image_features:
+            return b
+        b = dict(b)
+        b["observation.images"] = [b[k] for k in policy.config.image_features]
+        return b
+
     def next_batch():
         nonlocal it
         try:
@@ -227,7 +236,7 @@ def main() -> int:
     del p64
     policy.train()
     policy.zero_grad()
-    policy.model(batch)                                  # an L1 pass: draws the latent from the VAE encoder
+    policy.model(with_images(batch))                     # an L1 pass: draws the latent from the VAE encoder
     policy.sobolev_loss(batch, latent=policy.model.last_latent, method="fd_train").backward()
     gn = float(torch.sqrt(sum((q.grad.double() ** 2).sum() for q in policy.parameters() if q.grad is not None)))
     print(f"[check 2] float32, training mode: the Sobolev loss's gradient reaches the weights, norm {gn:.3e} "

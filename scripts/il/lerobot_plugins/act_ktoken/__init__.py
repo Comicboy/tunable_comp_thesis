@@ -18,10 +18,17 @@ policy_server.py and kswap_test.py import it themselves, so act_ktoken checkpoin
 convert_real_to_lerobot.py --law-slope): the policy's derivative with respect to each fingertip force
 input is matched to the admittance law's slope (modeling_act_ktoken.py; notes_real_setup.md 10.12).
 Checks and the anchor lambda_0: scripts/il/sobolev_check.py. sobolev_weight = 0 (default) = as before.
+
+2026-12-13: importing the package also applies fast_query (image datasets: the 50-step action query no
+longer decodes the 50 future camera frames; identical batches, the k2_wrist runs took 15 h because of it).
+Off with ACT_KTOKEN_NO_FAST_QUERY=1; check: scripts/il/fast_query_check.py.
 """
 
 from .configuration_act_ktoken import ACTKTokenConfig
 from .modeling_act_ktoken import ACTKTokenPolicy
 from .processor_act_ktoken import make_act_ktoken_pre_post_processors
+from . import fast_query
+
+fast_query.apply()
 
 __all__ = ["ACTKTokenConfig", "ACTKTokenPolicy", "make_act_ktoken_pre_post_processors"]

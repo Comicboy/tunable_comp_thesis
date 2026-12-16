@@ -15,6 +15,11 @@ For every demo (HDF5 files) and every rollout episode (rollout folders), at 25 H
 Per source and K: medians over the episodes, the hold/grasped force ratio, the hold ratio between the two K, and
 the correlation of hold force with contact height.
 
+Closing (added 2026-12-14 22:30): the index's commanded flexion (j1 + j3 + j4) from the first sample: when it has
+risen by 0.06 rad (onset) and by 0.75 rad (closed), both relative to the first contact, and the duration between;
+per K the quartiles and how many episodes close gradually (> --slow s) or quickly. In the rollouts at K = 100 the
+policy closes gradually (~3 s), at K = 300 quickly (~1.5 s): is that in the demos too?
+
 Run from the repo root on the robot PC (teleop env; demos and rollouts are both there):
     python scripts/real/grip_through_lift.py \\
         --demos logs/real/demos/lift_K100.hdf5 logs/real/demos/lift_K300.hdf5 \\
@@ -28,14 +33,33 @@ import argparse
 import json
 from pathlib import Path
 
+import warnings
+
 import h5py
 import numpy as np
+
+warnings.filterwarnings("ignore", category=RuntimeWarning)   # medians of empty groups print as nan
 
 INDEX = 1                         # finger index in the 5 fingertip forces
 INDEX_FLEX = [4, 6, 7]            # hand joints: index j1, j3, j4 (finger-major, j2 = spread)
 PHASES = [("grasped", 0.0, 0.010), ("lift 10-50", 0.010, 0.050), ("lift 50-100", 0.050, 0.100),
           ("lift 100-145", 0.100, 0.145)]
 HOLD_M, HOLD_DELAY_S, RATE_HZ = 0.145, 0.5, 25.0
+TOP = [("top 0-1 s", 0.0, 1.0), ("hold 1-2 s", 1.0, 2.0), ("hold 2-3 s", 2.0, 3.0), ("hold 3+ s", 3.0, 1e9)]
+SLOW_S = 2.5
+
+
+ONSET_RAD, CLOSED_RAD = 0.06, 0.75      # rise of the summed index flexion command (3 joints) from its first value
+
+
+def closing(t, cmd, t_contact) -> tuple[float, float, float]:
+    """(onset - contact, closed - contact, closed - onset) [s] of the index flexion command, NaN if not reached."""
+    x = cmd[:, INDEX_FLEX].sum(axis=1)
+    x = x - x[0]
+    on, cl = np.flatnonzero(x > ONSET_RAD), np.flatnonzero(x > CLOSED_RAD)
+    t_on = t[on[0]] if len(on) else np.nan
+    t_cl = t[cl[0]] if len(cl) else np.nan
+    return t_on - t_contact, t_cl - t_contact, t_cl - t_on
 
 
 def episode_stats(t, z, force, cmd, q, contact_n) -> dict | None:
@@ -48,17 +72,29 @@ def episode_stats(t, z, force, cmd, q, contact_n) -> dict | None:
     low_i = c + int(np.argmin(z[c:]))                    # the lowest TCP point after the first contact
     low = z[low_i]
     out = {"contact_z_mm": 1000 * z[c]}
+    out["onset_rel"], out["closed_rel"], out["closing_s"] = closing(t, cmd, t[c])
     after = np.arange(len(t)) >= c
     above = z - low
+    flex = cmd[:, INDEX_FLEX].sum(axis=1)
+    defl_all = flex - q[:, INDEX_FLEX].sum(axis=1)
+    reach = np.flatnonzero(after & (above >= HOLD_M))
+    t_top = t[reach[0]] if len(reach) else np.inf
+    sels = {}
     for name, lo, hi in PHASES:
-        sel = after & (above >= lo) & (above < hi)
+        sel = after & (above >= lo) & (above < hi) & (t < t_top)
         if name == "grasped":
             # from contact until the lift starts (no sample after the TCP first leaves the 10 mm band)
             first_out = np.flatnonzero(after & (np.arange(len(t)) > low_i) & (above >= hi))
             end = first_out[0] if len(first_out) else len(t)
             sel = after & (np.arange(len(t)) < end)
+        sels[name] = sel
         out[name] = float(f[sel].mean()) if sel.any() else np.nan
-    reach = np.flatnonzero(after & (above >= HOLD_M))
+    for name, lo, hi in TOP:
+        sels[name] = (t >= t_top + lo) & (t < t_top + hi)
+    for name, sel in sels.items():               # force, command and deflection along the whole sequence
+        out["F:" + name] = float(f[sel].mean()) if sel.any() else np.nan
+        out["cmd:" + name] = float(flex[sel].mean()) if sel.any() else np.nan
+        out["defl:" + name] = float(defl_all[sel].mean()) if sel.any() else np.nan
     if len(reach):
         h = after & (above >= HOLD_M) & (t >= t[reach[0]] + HOLD_DELAY_S)
         out["hold"] = float(f[h].mean()) if h.any() else np.nan
@@ -98,9 +134,15 @@ def read_rollouts(folders: list[Path], contact_n: float) -> dict:
             z_ = np.load(folder / f"episode_{e['episode']}.npz")
             st = np.asarray(z_["sample_state"], float)
             t = np.asarray(z_["sample_t"], float) - float(z_["sample_t"][0])
-            force, q = st[:, 32:37], st[:, 12:32]
+            # the fingertip forces from the tick log at the sample times (the state holds them only for
+            # policies with forces; the no-force state has 33 entries), the measured hand from the state (12-31)
+            tick_t = np.asarray(z_["tick_t"], float) - float(z_["sample_t"][0])
+            ti = np.clip(np.searchsorted(tick_t, t), 0, len(tick_t) - 1)
+            force, q = np.asarray(z_["force"], float)[ti], st[:, 12:32]
             cmd = np.asarray(z_["sample_action"], float)[:, 6:]
-            z = np.asarray(z_["sample_env"], float)[:, 2]
+            # the TCP height from the tick log at the sample times (the wrist networks have no environment
+            # state, so sample_env is empty for them; for the TCP networks the two agree)
+            z = np.asarray(z_["tcp_pose"], float)[ti, 2]
             s = episode_stats(t, z, force, cmd, q, contact_n)
             if s is not None:
                 per_k.setdefault(float(e["stiffness"]), []).append(s)
@@ -128,6 +170,27 @@ def report(label: str, per_k: dict) -> None:
     ks = sorted(holds)
     if len(ks) >= 2:
         print("  hold ratio " + ", ".join(f"K{k:g}/K{ks[-1]:g} {holds[k] / holds[ks[-1]]:.2f}" for k in ks[:-1]))
+    seq = [p[0] for p in PHASES] + [p[0] for p in TOP]
+    print("  through the lift (from reaching 145 mm: top / hold windows), medians: index force [N] / index command "
+          "j1+j3+j4 [rad] / deflection = command - measured [rad]")
+    print("    K      " + " | ".join(f"{c:>17s}" for c in seq))
+    for K in sorted(per_k):
+        v = per_k[K]
+        cells = []
+        for c in seq:
+            m = [np.nanmedian([x[f"{k}:{c}"] for x in v]) for k in ("F", "cmd", "defl")]
+            cells.append(f"{m[0]:4.2f}/{m[1]:5.3f}/{m[2]:5.3f}")
+        print(f"    {K:5g}  " + " | ".join(f"{c:>17s}" for c in cells))
+    print(f"  closing of the index command (+{ONSET_RAD} rad onset, +{CLOSED_RAD} rad closed; times relative to the first contact):")
+    for K in sorted(per_k):
+        v = per_k[K]
+        d = np.array([x["closing_s"] for x in v], float)
+        on = np.array([x["onset_rel"] for x in v], float)
+        cl = np.array([x["closed_rel"] for x in v], float)
+        q = lambda a: f"{np.nanpercentile(a, 25):+.2f} / {np.nanmedian(a):+.2f} / {np.nanpercentile(a, 75):+.2f}"
+        slow = int(np.sum(d > SLOW_S))
+        print(f"    K {K:5g}: duration quartiles {q(d)} s, slow (> {SLOW_S:g} s) {slow}/{np.isfinite(d).sum()}; "
+              f"onset {q(on)} s; closed {q(cl)} s")
 
 
 def main() -> int:
@@ -136,7 +199,10 @@ def main() -> int:
     ap.add_argument("--val-demos", nargs="*", type=Path, default=[], help="validation demo files")
     ap.add_argument("--rollouts", nargs="*", type=Path, default=[], help="rollout folders (each reported on its own)")
     ap.add_argument("--contact", type=float, default=0.3, help="[N] index force of the first contact (success rule)")
+    ap.add_argument("--slow", type=float, default=2.5, help="[s] a closing longer than this counts as gradual")
     args = ap.parse_args()
+    global SLOW_S
+    SLOW_S = args.slow
     if args.demos:
         report("training demos", read_demos(args.demos, args.contact))
     if args.val_demos:

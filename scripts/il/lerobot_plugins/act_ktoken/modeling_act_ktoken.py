@@ -48,6 +48,25 @@ training, ACTKTokenPolicy.forward adds Gaussian noise of hand_input_noise rad (c
 units per joint with the normaliser's standard deviation) to the measured hand joints of
 observation.state before anything else sees the batch -- the L1 pass, the VAE encoder and the Sobolev
 term all get the same noisy state. Eval mode and inference never add noise.
+
+K invariance before contact (invariance_weight > 0, 2026-12-15, notes_real_setup.md 10.17): the hand
+output with the real K is compared with the hand output with normalised log10 K = 0 (the dataset mean,
+the K token of k_hand_only's K-free pass), in normalised action units, over the chunk elements before
+the demo's first contact:
+
+    L += lambda_K * sum_{b, k, j} m[b, k] |a_hat_K[b, k, j] - a_hat_mean[b, k, j]| / (n_hand * sum m)
+    m[b, k] = (k < observation.precontact_steps[b]) and not action_is_pad[b, k],   j over the hand joints
+
+Both hand outputs come from two extra passes on the training path, as the Sobolev term's fd_train:
+training mode, the latent the L1 pass drew, the random state replayed between them, so both see the
+same dropout masks and differ only in K. (First version, the same day: the hand half of k_hand_only's
+doubled L1 pass as the reference, no extra pass; but the two halves of that batch get independent
+dropout masks, and invariance_check.py found 72 % of the term to be that dropout noise, not K.) The
+passes run the transformer on the B rows only (no K-free copy: only the hand is compared). The law's
+command does not depend on K before any contact, so this removes only the K dependence the network
+learned from chance differences between the K groups. Gradients reach both passes (the hand at the mean
+K is trained by nothing else). Logged: invariance_loss, precontact_share (the share of the batch's real
+chunk elements the mask covers).
 """
 
 import einops
@@ -374,6 +393,13 @@ class ACTKTokenPolicy(ACTPolicy):
         else:
             loss = l1_loss
 
+        if self.config.invariance_weight > 0:
+            # on the training path, with the latent this L1 pass drew (2026-12-15)
+            inv, share = self.invariance_loss(batch, latent=self.model.last_latent)
+            loss_dict["invariance_loss"] = inv.item()
+            loss_dict["precontact_share"] = share
+            loss = loss + self.config.invariance_weight * inv
+
         if self.config.sobolev_weight > 0:
             if self.training and self.config.sobolev_method != "fd_train":
                 raise ValueError(f"sobolev_method {self.config.sobolev_method!r} cannot be trained with: only "
@@ -385,6 +411,57 @@ class ACTKTokenPolicy(ACTPolicy):
             loss = loss + self.config.sobolev_weight * sobolev
 
         return loss, loss_dict
+
+    # --- K invariance before contact (2026-12-15) -------------------------------------------------------
+    def invariance_mask(self, batch: dict[str, Tensor], chunk: int) -> Tensor:
+        """(B, chunk) bool: chunk element k of sample b lies before the demo's first contact and is real."""
+        key = self.config.invariance_key
+        if key not in batch:
+            raise KeyError(f"invariance_weight > 0 needs {key} in the batch (convert_real_to_lerobot.py --precontact)")
+        steps = batch[key].reshape(-1, 1).to(torch.float32)
+        k = torch.arange(chunk, device=steps.device, dtype=torch.float32).unsqueeze(0)
+        return (k < steps) & ~batch["action_is_pad"]
+
+    def hand_with_latent(self, batch: dict[str, Tensor], state: Tensor, latent: Tensor) -> Tensor:
+        """The hand part of the action chunk for these inputs with `state` as observation.state and the given
+        latent, in the model's current mode: the transformer on the B rows, no K-free copy. (B, S, n_hand)."""
+        b = {OBS_STATE: state}
+        if OBS_ENV_STATE in batch:
+            b[OBS_ENV_STATE] = batch[OBS_ENV_STATE]
+        if self.config.image_features:
+            b[OBS_IMAGES] = batch[OBS_IMAGES] if OBS_IMAGES in batch else [batch[k] for k in self.config.image_features]
+        return self.model.transformer(b, latent.to(state.dtype))[..., self.config.k_free_action_dims:]
+
+    def invariance_hands(self, batch: dict[str, Tensor], latent: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        """The hand outputs with the real K and with normalised log10 K = 0 (the dataset mean), on the training
+        path: the model's current mode, the given latent (the L1 pass's; None -> a draw from N(0, 1)), the
+        random state replayed between the two passes so that both use the same dropout masks."""
+        state = batch[OBS_STATE]
+        if latent is None:
+            latent = torch.randn(state.shape[0], self.config.latent_dim, dtype=state.dtype, device=state.device)
+        latent = latent.detach()
+        at_mean = state.clone()
+        at_mean[:, self.model.stiffness_index] = 0.0
+        cuda = state.device.type == "cuda"
+        cpu_rng = torch.get_rng_state()
+        cuda_rng = torch.cuda.get_rng_state(state.device) if cuda else None
+        with_k = self.hand_with_latent(batch, state, latent)
+        torch.set_rng_state(cpu_rng)                         # replay: the same dropout masks in the second pass
+        if cuda:
+            torch.cuda.set_rng_state(cuda_rng, state.device)
+        mean_k = self.hand_with_latent(batch, at_mean, latent)
+        return with_k, mean_k
+
+    def invariance_loss(self, batch: dict[str, Tensor], latent: Tensor | None = None) -> tuple[Tensor, float]:
+        """Mean |hand(K) - hand(mean K)| over the masked chunk elements and the hand joints (normalised units),
+        and the share of the batch's real chunk elements the mask covers."""
+        with_k, mean_k = self.invariance_hands(batch, latent)
+        mask = self.invariance_mask(batch, with_k.shape[1])
+        diff = (with_k - mean_k).abs().sum(-1)                                     # (B, S)
+        m = mask.to(diff.dtype)
+        loss = (diff * m).sum() / (m.sum() * with_k.shape[-1]).clamp_min(1.0)
+        real = (~batch["action_is_pad"]).sum().clamp_min(1)
+        return loss, float(mask.sum().item() / real.item())
 
     # --- Sobolev term ---------------------------------------------------------------------------------
     def actions_with_latent(self, batch: dict[str, Tensor], state: Tensor, latent: Tensor) -> Tensor:

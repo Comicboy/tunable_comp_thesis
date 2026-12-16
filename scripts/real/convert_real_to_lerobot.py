@@ -29,6 +29,9 @@ robot build the state the same way; decided 2026-12-06):
     observation.law_slope          (20)  with --law-slope only: the admittance law's steady slope
                                          d q_cmd / d F per finger [rad/N] (law_slope.py), the target of
                                          the Sobolev term in the act_ktoken plugin; not a policy input
+    observation.precontact_steps   (1)   with --precontact only: samples from this one to the episode's
+                                         first contact (any fingertip force > 0), 0 from the contact on;
+                                         the mask of the K-invariance term; not a policy input
 
 Differences from the simulation's converter: no cube position (localised policy, one marked
 spot); 5 scalar fingertip forces instead of 15 vector components; 25 fps (the real recording
@@ -48,6 +51,14 @@ the hand model (URDF; his package on PYTHONPATH, as kswap_real.py). The act_ktok
 the key from the policy's inputs and uses it only for the Sobolev term (sobolev_weight > 0); the
 dataset is otherwise identical to the one without it. Printed: the slopes' size per finger, and as
 fingertip motion along the pad normal (should be -1000/K mm/N wherever not blocked).
+
+--precontact (2026-12-15, notes_real_setup.md 10.17): adds observation.precontact_steps, the number
+of samples from each sample to the episode's first contact, c - t before the contact and 0 from it on
+(c = the first sample with any fingertip force > 0; the glove reads exactly 0 before it). The
+act_ktoken plugin uses it to mask the K-invariance term: chunk element i of sample t counts as before
+the contact if i < c - t, so a chunk that reaches past the contact is constrained only up to it (after
+the contact the law makes the command K-dependent). Removed from the policy's inputs like the law
+slope. Printed: the first contact per K and the share of (sample, chunk element) pairs it covers.
 
 Refused (each with its reason): K = inf demos, a demo whose per-sample K differs from its K attribute, files of different splits, demos that differ in
 force unit, calibration factors, fingertip map, noise floor, admittance law or e_max (their forces
@@ -79,6 +90,15 @@ MUST_MATCH = ("force_unit", "glove_calibration_factors", "glove_regions_sha1", "
               "hand_q_lower", "hand_q_upper")
 OBS = ("joint_pos", "joint_vel", "hand_q", "fingertip_force", "stiffness")
 LAW_KEY = "observation.law_slope"
+PRE_KEY = "observation.precontact_steps"
+
+
+def precontact_steps(force: np.ndarray) -> tuple[np.ndarray, int]:
+    """(T, 5) fingertip forces -> (T,) samples to the first contact (any force > 0; 0 from it on), and the
+    contact index (T if the episode never touches)."""
+    touch = np.flatnonzero((np.asarray(force).reshape(len(force), -1) > 0).any(axis=1))
+    c = int(touch[0]) if len(touch) else len(force)
+    return np.maximum(c - np.arange(len(force)), 0).astype(np.float32), c
 
 
 def attr(a, key, default=None):
@@ -123,6 +143,7 @@ def read_demo(d, state_kind: str, env_kind: str, cameras: list[str], model=None)
         "source": str(attr(a, "success_source", "auto")),
     }
     T = len(out["action"])
+    out["precontact"], out["contact_index"] = precontact_steps(obs["fingertip_force"].reshape(T, len(FINGERS)))
     if model is not None:
         from tunable_comp_real.law_slope import episode_slopes, params_from_attrs
         rng = JointRange.from_attrs(a)
@@ -154,6 +175,9 @@ def main() -> int:
     ap.add_argument("--law-slope", action="store_true",
                     help="add observation.law_slope, the law's steady d q_cmd / d F [rad/N] (Sobolev term target)")
     ap.add_argument("--urdf", type=Path, default=None, help="--law-slope: hand URDF if the demos' path does not exist here")
+    ap.add_argument("--precontact", action="store_true",
+                    help="add observation.precontact_steps, the samples to the first contact (K-invariance mask)")
+    ap.add_argument("--chunk", type=int, default=50, help="--precontact: chunk size, only for the coverage printout")
     args = ap.parse_args()
 
     cameras = [c for c in args.images.split(",") if c]
@@ -223,6 +247,8 @@ def main() -> int:
     }
     if model is not None:
         features[LAW_KEY] = {"dtype": "float32", "shape": (20,), "names": [f"{j}.law_slope" for j in hand_names]}
+    if args.precontact:
+        features[PRE_KEY] = {"dtype": "float32", "shape": (1,), "names": ["precontact_steps"]}
     if args.env_state != "none":
         features["observation.environment_state"] = {"dtype": "float32", "shape": (ENV_STATES[args.env_state],),
                                                      "names": env_state_names(args.env_state)}
@@ -242,7 +268,7 @@ def main() -> int:
     ds = LeRobotDataset.create(repo_id=args.repo_id, fps=fps_, features=features, root=root,
                                robot_type="ur5e_wuji_hand2", use_videos=False)
 
-    sources, law_stats = [], []
+    sources, law_stats, pre_stats = [], [], []
     for path, name, K, src in plan:
         with h5py.File(path, "r") as f:
             ep = read_demo(f["data"][name], args.state, args.env_state, cameras, model)
@@ -253,14 +279,17 @@ def main() -> int:
                 frame = {"observation.state": ep["state"][t], "action": ep["action"][t], "task": args.task}
                 if model is not None:
                     frame[LAW_KEY] = ep["law_slope"][t]
+                if args.precontact:
+                    frame[PRE_KEY] = ep["precontact"][t:t + 1]
                 if args.env_state != "none":
                     frame["observation.environment_state"] = ep["env"][t]
                 for c in cameras:
                     frame[f"observation.images.{c}"] = decode(ep["images"][c][t])
                 ds.add_frame(frame)
         ds.save_episode()
+        pre_stats.append((K, ep["contact_index"], T))
         sources.append({"episode": len(sources), "file": str(path), "demo": name, "stiffness": K,
-                        "success_source": src, "samples": T})
+                        "success_source": src, "samples": T, "first_contact": ep["contact_index"]})
         print(f"[convert] episode {len(sources) - 1:3d} <- {path}:{name} (K = {K:g}, {T} samples, {src})")
     ds.finalize()
     (root / "source_episodes.json").write_text(json.dumps(sources, indent=1))
@@ -271,6 +300,8 @@ def main() -> int:
         "law_slope": ({"key": LAW_KEY, "kind": "steady", "unit": "rad/N", "formula": "-J_f^+(q) n_f / K",
                        "urdf": str(model.urdf)}
                       if model is not None else None),
+        "precontact": ({"key": PRE_KEY, "contact": "any fingertip force > 0", "unit": "samples"}
+                       if args.precontact else None),
         "matched_attrs": {k: np.asarray(v).tolist() for k, v in (first or {}).items()}}, indent=1, default=str))
 
     # --- load it back and compare ---------------------------------------------------------------------
@@ -289,6 +320,8 @@ def main() -> int:
                             float(np.abs(item["action"].numpy() - ep["action"][t]).max()))
                 if model is not None:
                     worst = max(worst, float(np.abs(item[LAW_KEY].numpy() - ep["law_slope"][t]).max()))
+                if args.precontact:
+                    worst = max(worst, float(np.abs(item[PRE_KEY].numpy() - ep["precontact"][t:t + 1]).max()))
                 if args.env_state != "none":
                     worst = max(worst, float(np.abs(item["observation.environment_state"].numpy() - ep["env"][t]).max()))
                 for c in cameras:
@@ -304,8 +337,33 @@ def main() -> int:
           f"K per episode: {sorted({s['stiffness'] for s in sources})}")
     if model is not None:
         report_slopes(model, law_stats)
+    if args.precontact:
+        report_precontact(pre_stats, fps_, args.chunk)
     print(f"\n[convert] {'DATASET OK' if ok else 'CHECK FAILED'}: {root.resolve()}")
     return 0 if ok else 1
+
+
+def report_precontact(pre_stats: list, fps: int, chunk: int) -> None:
+    """When the first contact comes per K, and how much of the training the K-invariance mask covers:
+    the share of (sample, chunk element) pairs before the contact, of all pairs with a real action."""
+    print(f"\n[pre] observation.precontact_steps: first contact (any fingertip force > 0) and the mask's coverage "
+          f"(chunk {chunk})")
+    by_K: dict[float, list] = {}
+    for K, c, T in pre_stats:
+        by_K.setdefault(K, []).append((c, T))
+    for K in sorted(by_K):
+        v = by_K[K]
+        c = np.array([x[0] for x in v], float)
+        never = int(sum(x[0] >= x[1] for x in v))
+        masked = total = 0
+        for ci, T in v:
+            for t in range(T):
+                n = min(chunk, T - t)                              # real (unpadded) chunk elements
+                total += n
+                masked += min(n, max(ci - t, 0))
+        print(f"      K = {K:5g}: first contact after {np.median(c) / fps:.2f} s (median; "
+              f"{np.min(c) / fps:.2f}-{np.max(c) / fps:.2f}), never {never}/{len(v)}; "
+              f"pairs before the contact {100.0 * masked / max(total, 1):.1f} %")
 
 
 def report_slopes(model, law_stats: list) -> None:

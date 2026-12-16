@@ -28,6 +28,19 @@ hand_input_noise > 0 (rad), Gaussian noise of that standard deviation is added t
 joints in observation.state during training only (each joint, each sample, each step independently),
 so the measured hand becomes a less reliable cue and the network has to lean on the rest of the state.
 Inference never adds noise. 0 (default) is the plugin exactly as before.
+
+2026-12-15: the K-invariance term (invariance_* fields; notes_real_setup.md 10.17). Before the first
+contact the admittance law's command does not depend on K (no force, nothing to yield to), yet the
+networks' hand output does: K acts as a label for chance differences between the K groups of the demos
+(overfitting through the K input). With invariance_weight > 0 (lambda_K) the loss also includes the L1
+distance, in normalised action units, between the hand output with the real K and the hand output with
+normalised log10 K = 0 (the dataset mean, the K token of k_hand_only's K-free pass), over the chunk
+elements before the demo's first contact (observation.precontact_steps, convert_real_to_lerobot.py
+--precontact: element i of sample t counts if i < its value). Both outputs come from two extra passes on
+the training path with identical dropout masks (as the Sobolev term's fd_train; modeling_act_ktoken.py).
+Needs k_hand_only (its K-free token defines the reference; the term is meant for networks whose arm is
+already K-free). The key is a training input to the loss only, never a policy input: removed here like
+the law slope. invariance_weight = 0 (default) is the plugin exactly as before.
 """
 
 from dataclasses import dataclass, field
@@ -91,10 +104,18 @@ class ACTKTokenConfig(ACTConfig):
     # "noforce": arm q 6, arm q_dot 6, hand q 20, ...) have them at 12-31.
     hand_input_indices: list[int] = field(default_factory=lambda: list(range(12, 32)))
 
+    # --- K invariance before contact (2026-12-15) ---------------------------------------------------------
+    # lambda_K: weight of the K-invariance term (0 = off, the plugin as before).
+    invariance_weight: float = 0.0
+    # Dataset key with the samples to the episode's first contact (1 per sample); written by
+    # convert_real_to_lerobot.py --precontact. Chunk element i of sample t is before the contact if i < value.
+    invariance_key: str = "observation.precontact_steps"
+
     def validate_features(self) -> None:
-        # the law's slope is a training target, never a policy input
-        if self.input_features and self.sobolev_slope_key in self.input_features:
-            self.input_features.pop(self.sobolev_slope_key)
+        # the law's slope and the pre-contact mask are used by the loss only, never policy inputs
+        for key in (self.sobolev_slope_key, self.invariance_key):
+            if self.input_features and key in self.input_features:
+                self.input_features.pop(key)
         super().validate_features()
         if self.robot_state_feature is None or self.robot_state_feature.shape[0] < 2:
             raise ValueError("act_ktoken needs observation.state with log10 K and at least one other entry.")
@@ -109,6 +130,11 @@ class ACTKTokenConfig(ACTConfig):
             if self.sobolev_weight > 0 and self.sobolev_action_offset < self.k_free_action_dims:
                 raise ValueError(f"sobolev_action_offset {self.sobolev_action_offset} points into the K-free arm "
                                  f"part (first {self.k_free_action_dims} entries): the Sobolev term acts on the hand.")
+        if self.invariance_weight < 0:
+            raise ValueError(f"invariance_weight must be >= 0, got {self.invariance_weight}.")
+        if self.invariance_weight > 0 and not self.k_hand_only:
+            raise ValueError("invariance_weight > 0 needs k_hand_only: its K-free token is the term's reference "
+                             "and the arm must already be K-free.")
         if self.hand_input_noise < 0:
             raise ValueError(f"hand_input_noise must be >= 0, got {self.hand_input_noise}.")
         if self.hand_input_noise > 0:
